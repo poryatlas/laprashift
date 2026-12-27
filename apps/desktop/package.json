@@ -1,0 +1,36 @@
+{
+  "name": "laprashift-desktop",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "check": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "build": "npm run check && vite build",
+    "tauri": "tauri"
+  },
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.0.0",
+    "@tauri-apps/api": "^2.9.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "@vue/test-utils": "^2.6.0",
+    "jsdom": "^31.3.0",
+    "typescript": "~5.9.3",
+    "vite": "^8.0.0",
+    "vitest": "^4.1.12",
+    "vue-tsc": "^3.1.0"
+  },
+  "overrides": {
+    "js-beautify@2.0.3": {
+      "glob": "^15.0.16"
+    }
+  }
+}

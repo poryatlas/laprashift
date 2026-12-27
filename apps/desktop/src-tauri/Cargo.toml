@@ -1,0 +1,21 @@
+[package]
+name = "laprashift"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+native-smoke = ["tauri/custom-protocol"]
+
+[[test]]
+name = "native_smoke"
+harness = false
+required-features = ["native-smoke"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+lapra-core = { path = "../../../crates/lapra-core" }
+tauri = { version = "2", features = [] }

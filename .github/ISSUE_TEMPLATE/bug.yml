@@ -1,0 +1,33 @@
+name: Desktop bug
+description: Report a reproducible issue on Windows or macOS.
+body:
+  - type: markdown
+    attributes:
+      value: Never include credentials, private URLs, full command lines, or process dumps. See SECURITY.md for private reports.
+  - type: input
+    id: system
+    attributes:
+      label: OS version and CPU architecture
+      placeholder: Windows 11 x64 or macOS 15 arm64
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: LapraShift version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the app version, whether it was running, and the port type if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Expected and observed results
+      description: Distinguish a TCP check, a launch request, and an observed application connection.
+    validations:
+      required: true

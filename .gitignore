@@ -1,0 +1,24 @@
+# Build output
+/target/
+**/node_modules/
+**/dist/
+/apps/desktop/src-tauri/gen/
+/apps/desktop/src-tauri/target/
+*.log
+*.tsbuildinfo
+
+# Local tools and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local settings and signing files
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.mobileprovision

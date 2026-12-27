@@ -1,0 +1,61 @@
+name: Desktop checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: Desktop on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install the repository Rust toolchain
+        run: rustup toolchain install
+      - name: Record platform and toolchain
+        run: |
+          node -p "process.platform + ' ' + process.arch + ' Node ' + process.version"
+          npm --version
+          rustc -Vv
+          cargo -V
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test routing logic
+        run: cargo test --locked -p lapra-core
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Test the Vue interface
+        working-directory: apps/desktop
+        run: npm test
+      - name: Build the frontend and native debug binary
+        working-directory: apps/desktop
+        run: npm run tauri -- build --debug --no-bundle --ci -- --locked
+      - name: Test native commands and TCP behavior
+        run: cargo test --locked -p laprashift
+      - name: Exercise the built frontend in the native WebView
+        timeout-minutes: 10
+        run: cargo test --locked -p laprashift --features native-smoke --test native_smoke
+      - name: Lint Rust
+        run: cargo clippy --locked --workspace --all-targets --features laprashift/native-smoke -- -D warnings
