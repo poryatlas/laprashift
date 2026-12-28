@@ -1,11 +1,19 @@
 use lapra_core::loopback_endpoint;
+use std::io;
 use std::net::TcpStream;
 use std::time::Duration;
 
 /// Try a single TCP connection without sending a proxy request.
 pub fn check(port: u16) -> Result<bool, &'static str> {
-    let address = loopback_endpoint(port).ok_or("invalid_port")?;
-    Ok(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
+    if port == 0 {
+        return Err("invalid_port");
+    }
+    Ok(connect(port).is_ok())
+}
+
+pub(crate) fn connect(port: u16) -> io::Result<()> {
+    let address = loopback_endpoint(port).ok_or(io::ErrorKind::InvalidInput)?;
+    TcpStream::connect_timeout(&address, Duration::from_secs(1)).map(drop)
 }
 
 #[cfg(test)]

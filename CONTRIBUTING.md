@@ -29,7 +29,7 @@ npm ci
 npm run tauri -- dev
 ```
 
-For UI-only work, `npm run dev` serves the layout at `http://127.0.0.1:1420`. Port checks and argument generation require the native window. Run `npm test` for Vitest and Vue Test Utils with mocked Tauri calls. Run `npm run build` to type-check and build the frontend.
+For UI-only work, `npm run dev` serves the layout at `http://127.0.0.1:1420`. Port checks and argument generation require the native window. Run `npm test` for Vitest and Vue Test Utils with mocked Tauri calls. Run `npm run build` to type-check and build the frontend. On Windows, run from a local disk under a normal user account. Check the [preview notes](docs/windows-preview.md) if a shared workspace returns partial process counts or denies WebView initialization.
 
 ## Desktop checks
 
@@ -46,9 +46,13 @@ cargo test --locked -p laprashift --features native-smoke --test native_smoke
 cargo clippy --locked --workspace --all-targets --features laprashift/native-smoke -- -D warnings
 ```
 
-The [native smoke test](apps/desktop/src-tauri/tests/native_smoke.rs) embeds the built frontend. It opens the main window, enters a temporary IPv4 loopback port, verifies the generated argument, clicks the check button and confirms a connection reached the listener. Rebuild the frontend after UI changes. The test closes its window automatically.
+The [native smoke test](apps/desktop/src-tauri/tests/native_smoke.rs) embeds the built frontend in a hidden window with focus disabled. It checks the inherited default and explicit loopback probe. Windows also checks the verifier's received argument and counts preflight connections after a double click. Rebuild the frontend after UI changes. A separate Windows fixture compiles with rustc and starts without a window.
 
-The [desktop workflow](.github/workflows/desktop.yml) runs these checks on Windows and macOS for pull requests and pushes to `main`. Record the actual OS, CPU architecture, WebView version and commit for manual checks. Use the [compatibility procedure](docs/compatibility.md) before claiming support for an app.
+Read each ignored test's description before selecting it by name. Several Windows tests inspect installed clients or a running proxy service. Two opt-in trials launch real Discord or T3 Code clients. Avoid running the entire ignored suite on a working desktop. Report the selected tests separately from the default suite.
+
+The hidden test uses no tray, production preferences or singleton claim. For a Windows tray measurement, manually start the release build, hide its window and run [measure-windows-tray.ps1](tools/measure-windows-tray.ps1) in PowerShell. The defaults allow 60 seconds to settle, then sample the launcher and its WebView2 descendants once per second for five minutes. CPU is relative to one logical core. If the process set changes, repeat the measurement. The script never starts or stops the launcher.
+
+The [desktop workflow](.github/workflows/desktop.yml) runs the automated checks on Windows and macOS for pull requests and pushes to `main`. Record the actual OS, CPU architecture, WebView version and commit for manual checks. Use the [compatibility procedure](docs/compatibility.md) before claiming support for an app.
 
 ## Before a pull request
 
@@ -57,6 +61,7 @@ The [desktop workflow](.github/workflows/desktop.yml) runs these checks on Windo
 3. For UI changes, test keyboard navigation, narrow windows, both color schemes, invalid input, and switching modes during a check. Include a screenshot and identify any mocked data.
 4. Update both READMEs for changes to public behavior. Commit the corresponding lockfile for dependency changes. Keep unrelated upgrades separate.
 5. Report which checks ran and which still need another machine. Remove usernames, entire command lines, proxy URLs, and tokens from examples and screenshots.
+6. For a milestone, update the [shareable progress summary](docs/progress.md) with the version, user-visible changes, evidence, limits and next checks. Keep detailed reproduction steps in a separate [review note](docs/reviews/0.3.0-preview.5.md) using synthetic data. Exclude local paths, machine and process identifiers, network settings, private content, raw logs and backups from the summary.
 
 [Dependabot](.github/dependabot.yml) checks Cargo, npm and GitHub Actions weekly. Keep the Tauri API and Rust crate on compatible versions. When updating Vue Test Utils, recheck the scoped `js-beautify` override that replaces its deprecated `glob` dependency. Review [third-party notices](docs/credits.md) before shipping any binaries.
 

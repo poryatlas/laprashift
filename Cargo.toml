@@ -4,6 +4,6 @@ members = ["crates/lapra-core", "apps/desktop/src-tauri"]
 default-members = ["crates/lapra-core"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.3.0-preview.6"
 edition = "2021"
 license = "MIT"

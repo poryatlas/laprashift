@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    laprashift::build()
-        .expect("failed to start LapraShift")
-        .run(|_, _| {});
+    #[cfg(windows)]
+    if let Some(code) = laprashift::argument_check() {
+        std::process::exit(code);
+    }
+    laprashift::run();
 }

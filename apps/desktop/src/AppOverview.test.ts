@@ -1,0 +1,330 @@
+// @vitest-environment jsdom
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import AppOverview from './AppOverview.vue'
+import type { Preferences } from './preferences'
+
+const settings: Preferences = {
+  resident: true, trayAvailable: true, warning: null, version: 2,
+  entries: [
+    { key: 'a', path: 'C:\\ai\\T3 Code.exe', port: 10808, endpoint: 1 },
+    { key: 'b', path: 'C:\\chat\\Discord.exe', port: null },
+  ],
+  endpoints: [{ name: '工作', port: 10808, id: 1 }],
+}
+const sample = {
+  at: 2000, cpuTicks: '10000000', logicalCpus: 2, workingSet: 1048576, processes: 4,
+  identity: 'p', tcpConnections: 2, ports: [10809], portCounts: [[10809, 2]],
+}
+const snapshot = [
+  { key: 'a', sample, error: null },
+  { key: 'b', sample: null, error: 'saved_changed' },
+]
+const ready = { key: 'a', pids: [123, 124], status: 'ready', port: 10808, adapter: 't3', error: null }
+const skipped = { ...ready, key: 'b', pids: [], status: 'skipped', error: 'already_running' }
+const host = {
+  key: 'host', port: 10808,
+  path: 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe',
+}
+const preview = { plan: 91, rows: [ready, skipped] }
+const read = vi.fn()
+const prepare = vi.fn()
+const submit = vi.fn()
+const cancel = vi.fn()
+const change = vi.fn()
+beforeEach(() => {
+  vi.useFakeTimers()
+  read.mockReset().mockResolvedValue(snapshot)
+  prepare.mockReset().mockResolvedValue(preview)
+  submit.mockReset().mockResolvedValue([{ ...ready, status: 'submitted' }, skipped])
+  cancel.mockReset()
+  change.mockReset().mockResolvedValue(true)
+  mockIPC((name, payload) => {
+    if (name === 'sample_saved') return read()
+    if (name === 'prepare_batch') return prepare(payload)
+    if (name === 'submit_batch') return submit(payload)
+    if (name === 'cancel_batch') return cancel(payload)
+    throw new Error(name)
+  })
+})
+afterEach(() => { clearMocks(); vi.useRealTimers() })
+enableAutoUnmount(afterEach)
+async function open(entries = settings.entries, groups?: Preferences['groups']) {
+  const app = mount(AppOverview, { props: { settings: { ...settings, entries, groups }, visible: true, saving: false, change } })
+  await flushPromises()
+  return app
+}
+
+it('opens an empty overview without polling and points to the picker', async () => {
+  const app = await open([])
+  expect(read).not.toHaveBeenCalled()
+  await app.get('button').trigger('click')
+  expect(app.emitted('add')).toHaveLength(1)
+})
+
+const work = { id: 2, name: 'Work', keys: ['a'] }
+const chat = { id: 7, name: '聊天', keys: ['b'] }
+
+it('saves a named group from the current selection and validates names and members before saving', async () => {
+  const app = await open(settings.entries, [work])
+  expect(app.get<HTMLButtonElement>('#add-group').element.disabled).toBe(true)
+  await app.get('#all-apps').setValue(true)
+  await app.get('#add-group').trigger('click')
+  expect(app.find('#start-selected').exists()).toBe(false)
+  for (const invalid of [' ', 'a'.repeat(33), 'http://example', 'user@host', 'a\u202eb', ' wOrK ', '-_']) {
+    await app.get('#group-name').setValue(invalid)
+    expect(app.get<HTMLButtonElement>('#save-group').element.disabled).toBe(true)
+    await app.get('form').trigger('submit')
+  }
+  await app.get('#group-name').setValue(' 工作 1 ')
+  await app.get('#all-apps').setValue(false)
+  await app.get('form').trigger('submit')
+  expect(change).not.toHaveBeenCalled()
+  await app.get('input[value="b"]').setValue(true)
+  await app.get('form').trigger('submit')
+  expect(change).toHaveBeenCalledExactlyOnceWith('save_group', { previous: null, name: '工作 1', keys: ['b'] })
+  expect(prepare).not.toHaveBeenCalled()
+})
+
+it('restores the old checklist on cancel and edits a group by its original snapshot even at the group limit', async () => {
+  const groups = [work, ...Array.from({ length: 11 }, (_, i) => ({ id: i + 10, name: '组合 ' + i, keys: ['b'] }))]
+  const app = await open(settings.entries, groups)
+  const a = app.get<HTMLInputElement>('input[value="a"]')
+  const b = app.get<HTMLInputElement>('input[value="b"]')
+  await b.setValue(true)
+  expect(app.get<HTMLButtonElement>('#add-group').element.disabled).toBe(true)
+  await app.get('#edit-group').trigger('click')
+  expect(a.element.checked).toBe(true)
+  expect(b.element.checked).toBe(false)
+  expect(app.get<HTMLButtonElement>('#save-group').element.disabled).toBe(true)
+  await app.get('#cancel-group').trigger('click')
+  expect(a.element.checked).toBe(false)
+  expect(b.element.checked).toBe(true)
+  await app.get('#edit-group').trigger('click')
+  await app.get('#group-name').setValue('办公')
+  await b.setValue(true)
+  change.mockResolvedValueOnce(false)
+  await app.get('form').trigger('submit')
+  await flushPromises()
+  expect(change).toHaveBeenCalledExactlyOnceWith('save_group', { previous: work, name: '办公', keys: ['a', 'b'] })
+  expect(app.get<HTMLInputElement>('#group-name').element.value).toBe('办公')
+  expect(work.keys).toEqual(['a'])
+})
+
+it('removes only the chosen group after confirmation', async () => {
+  const app = await open(settings.entries, [work, chat])
+  await app.get('#group-picker').setValue('7')
+  await app.get('#remove-group').trigger('click')
+  expect(app.get('.groups').text()).toContain('聊天')
+  await app.get('#cancel-group').trigger('click')
+  expect(change).not.toHaveBeenCalled()
+  await app.get('#remove-group').trigger('click')
+  await app.get('#confirm-remove-group').trigger('click')
+  expect(change).toHaveBeenCalledExactlyOnceWith('remove_group', { group: chat })
+  expect(prepare).not.toHaveBeenCalled()
+})
+
+it('loads members without launching and previews only the chosen group, ignoring unrelated checks', async () => {
+  const app = await open(settings.entries, [work, chat])
+  await app.get('#choose-group').trigger('click')
+  expect(app.get<HTMLInputElement>('input[value="a"]').element.checked).toBe(true)
+  expect(prepare).not.toHaveBeenCalled()
+  await app.get('#group-picker').setValue('7')
+  prepare.mockResolvedValueOnce({ plan: 105, rows: [skipped] })
+  await app.get('#start-group').trigger('click')
+  await flushPromises()
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({ keys: ['b'], action: 'start' })
+  expect(app.get('.report').text()).toContain('聊天')
+  expect(app.get('.report').text()).toContain('已有实例')
+  expect(app.get<HTMLInputElement>('input[value="a"]').element.checked).toBe(false)
+  expect(app.get<HTMLInputElement>('input[value="b"]').element.checked).toBe(true)
+  for (const id of ['add-group', 'choose-group', 'start-group', 'edit-group', 'remove-group']) {
+    expect(app.get<HTMLButtonElement>('#' + id).element.disabled).toBe(true)
+  }
+  expect(app.find('#confirm-batch').exists()).toBe(false)
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('keeps the saved port distinct from observed ports and handles errors per app', async () => {
+  const app = await open()
+  expect(app.text()).toContain('工作 10808')
+  expect(app.text()).toContain('10809')
+  expect(app.text()).toContain('1.0 MiB')
+  expect(app.text()).toContain('移位')
+  expect(app.get<HTMLButtonElement>('#start-selected').element.disabled).toBe(true)
+  await vi.advanceTimersByTimeAsync(20000)
+  expect(read).toHaveBeenCalledTimes(1)
+  await app.get('.open').trigger('click')
+  expect(app.emitted('open')).toEqual([[settings.entries[0]]])
+})
+
+it('shares a serial sample loop, discards late responses and stays paused on restore', async () => {
+  const app = await open()
+  let resolve!: (data: unknown) => void
+  read.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+  await app.get('#live-all').trigger('click')
+  await vi.advanceTimersByTimeAsync(20000)
+  expect(read).toHaveBeenCalledTimes(2)
+  await app.setProps({ visible: false })
+  resolve([{ key: 'a', sample: { ...sample, ports: [55555] } }])
+  await flushPromises()
+  await app.setProps({ visible: true })
+  await vi.advanceTimersByTimeAsync(20000)
+  expect(app.text()).not.toContain('55555')
+  expect(read).toHaveBeenCalledTimes(2)
+  await app.get('#live-all').trigger('click')
+  await flushPromises()
+  read.mockResolvedValueOnce([{ key: 'a', sample: { ...sample, at: 7000, cpuTicks: '20000000' } }])
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(app.text()).toContain('10.0%')
+  await app.get('#live-all').trigger('click')
+  await vi.advanceTimersByTimeAsync(20000)
+  expect(read).toHaveBeenCalledTimes(4)
+})
+
+it('submits only a native plan, once, after listing ready and skipped entries', async () => {
+  const app = await open()
+  await app.get('#all-apps').setValue(true)
+  await app.get('#start-selected').trigger('click')
+  await flushPromises()
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({ keys: ['a', 'b'], action: 'start' })
+  expect(submit).not.toHaveBeenCalled()
+  expect(app.get('.report').text()).toContain('已有实例')
+  expect(app.get('.report').text()).toContain('C:\\ai\\T3 Code.exe')
+  const button = app.get('#confirm-batch')
+  expect(button.text()).toContain('1 个应用')
+  await Promise.all([button.trigger('click'), button.trigger('click')])
+  await flushPromises()
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ plan: 91 })
+  expect(app.text()).toContain('已提交启动')
+  expect(app.emitted('applied')).toHaveLength(1)
+  expect(app.get<HTMLInputElement>('#all-apps').element.checked).toBe(false)
+})
+
+it.each([null, 10808])('reviews one shared host with port %s before a Codex cold start', async port => {
+  const row = { ...ready, key: host.key, adapter: 'codex', pids: [], port }
+  prepare.mockResolvedValueOnce({ plan: 92, rows: [row] })
+  submit.mockResolvedValueOnce([{ ...row, status: 'submitted' }])
+  const app = await open([{ ...host, port }])
+  expect(app.get('.open').text()).toContain('ChatGPT / Codex')
+  expect(app.get('.open').attributes('title')).toBe(host.path)
+  await app.get('#all-apps').setValue(true)
+  await app.get('#start-selected').trigger('click')
+  await flushPromises()
+  const report = app.get('.report').text()
+  expect(report).toContain(host.path)
+  expect(report).toContain('ChatGPT / Codex 与 Skydive 共享宿主')
+  expect(report).toContain('不会打开 Skydive')
+  expect(report).toContain('未验证模型请求')
+  expect(report.includes('NODE_USE_ENV_PROXY')).toBe(!!port)
+  expect(report.includes('--proxy-server')).toBe(!!port)
+  expect(report).toContain(port ? '127.0.0.1:10808' : '沿用原设置')
+  expect(submit).not.toHaveBeenCalled()
+  await app.get('#confirm-batch').trigger('click')
+  await flushPromises()
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ plan: 92 })
+  expect(app.get('.report').text()).toContain('已提交启动')
+})
+
+it.each([null, 10808])('identifies Skydive in the group preview and receipt for port %s', async port => {
+  const row = { ...ready, key: host.key, adapter: 'codex', skydive: true, pids: [], port }
+  prepare.mockResolvedValueOnce({ plan: 94, rows: [row] })
+  submit.mockResolvedValueOnce([{ ...row, status: 'submitted' }])
+  const entry = { ...host, port, skydive: true }
+  const app = await open([entry], [{ id: 5, name: '日常', keys: [host.key] }])
+  expect(app.get('.open').text()).toContain('Skydive')
+  await app.get('.open').trigger('click')
+  expect(app.emitted('open')).toEqual([[entry]])
+  await app.get('#start-group').trigger('click')
+  await flushPromises()
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({ keys: [host.key], action: 'start' })
+  expect(submit).not.toHaveBeenCalled()
+  const report = app.get('.report').text()
+  expect(report).toContain('Skydive 入口')
+  expect(report).toContain('--open-skydive')
+  expect(report).not.toContain('不会打开 Skydive')
+  expect(report.includes('--proxy-server')).toBe(!!port)
+  expect(report.includes('NODE_USE_ENV_PROXY')).toBe(!!port)
+  await app.get('#confirm-batch').trigger('click')
+  await flushPromises()
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ plan: 94 })
+  await app.setProps({ settings: { ...settings, entries: [host] } })
+  expect(app.get('.open').text()).toContain('ChatGPT / Codex')
+  expect(app.get('.report').text()).toContain('Skydive 入口')
+  expect(app.get('.report').text()).toContain('--open-skydive')
+  expect(app.get('.report').text()).toContain('已提交启动')
+})
+
+it.each([
+  ['restart', 'restart_unsupported', '仅支持正常重启'],
+  ['start', 'codex_busy', '不会唤起'],
+  ['start', 'codex_pending', '等待转交'],
+])('never offers to submit a shared host skipped for %s with %s', async (action, error, message) => {
+  prepare.mockResolvedValueOnce({ plan: 93, rows: [{ ...skipped, key: host.key, adapter: 'codex', error }] })
+  const app = await open([host])
+  await app.get('#all-apps').setValue(true)
+  await app.get('#' + action + '-selected').trigger('click')
+  await flushPromises()
+  expect(app.get('.report').text()).toContain(message)
+  expect(app.get('.report').text()).toContain('共享宿主')
+  expect(app.find('#confirm-batch').exists()).toBe(false)
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('shows restart risks and expires a confirmation without closing anything', async () => {
+  const app = await open()
+  await app.get('#all-apps').setValue(true)
+  await app.get('#restart-selected').trigger('click')
+  await flushPromises()
+  expect(app.text()).toContain('通话')
+  expect(app.text()).toContain('123、124')
+  expect(app.text()).toContain('NODE_USE_ENV_PROXY')
+  await vi.advanceTimersByTimeAsync(120000)
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ plan: 91 })
+  expect(app.find('#confirm-batch').exists()).toBe(false)
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('discards even a late preflight if the window was hidden and restored', async () => {
+  let resolve!: (data: unknown) => void
+  prepare.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+  const app = await open()
+  await app.get('#all-apps').setValue(true)
+  await app.get('#restart-selected').trigger('click')
+  await app.setProps({ visible: false })
+  await app.setProps({ visible: true })
+  resolve(preview)
+  await flushPromises()
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ plan: 91 })
+  expect(app.find('#confirm-batch').exists()).toBe(false)
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('omits confirmation if every app was skipped', async () => {
+  prepare.mockResolvedValueOnce({ plan: 11, rows: [skipped] })
+  const app = await open()
+  await app.get('#all-apps').setValue(true)
+  await app.get('#start-selected').trigger('click')
+  await flushPromises()
+  expect(app.find('#confirm-batch').exists()).toBe(false)
+  await app.get('#dismiss-batch').trigger('click')
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ plan: 11 })
+})
+
+it.each([
+  ['restart_cancelled', '已取消正常重启'], [new Error('IPC'), '启动结果不明'],
+])('does not retry an interrupted or cancelled restart', async (error, text) => {
+  submit.mockRejectedValueOnce(error)
+  const app = await open()
+  await app.get('#all-apps').setValue(true)
+  await app.get('#restart-selected').trigger('click')
+  await flushPromises()
+  await app.get('#confirm-batch').trigger('click')
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(120000)
+  expect(app.text()).toContain(text)
+  expect(!!app.emitted('applied')).toBe(error !== 'restart_cancelled')
+  expect(submit).toHaveBeenCalledTimes(1)
+  expect(app.find('#confirm-batch').exists()).toBe(false)
+})

@@ -14,8 +14,8 @@
       {
         "label": "main",
         "title": "LapraShift",
-        "width": 760,
-        "height": 610,
+        "width": 960,
+        "height": 790,
         "minWidth": 480,
         "minHeight": 480
       }
@@ -26,7 +26,52 @@
         {
           "identifier": "main",
           "windows": ["main"],
-          "permissions": []
+          "permissions": [
+            "allow-preview-chromium",
+            "allow-check-port",
+            "allow-quality-status",
+            "allow-quality-start",
+            "allow-quality-stop",
+            "allow-quality-clear",
+            "allow-journal-history",
+            "allow-journal-export",
+            "allow-journal-clear",
+            "allow-traffic-status",
+            "allow-traffic-watch",
+            "allow-traffic-start",
+            "allow-traffic-stop",
+            "allow-traffic-history",
+            "allow-traffic-clear",
+            "allow-select-target",
+            "allow-prepare-launch",
+            "allow-submit-launch",
+            "allow-inspect-target",
+            "allow-sample-target",
+            "allow-sample-saved",
+            "allow-prepare-batch",
+            "allow-submit-batch",
+            "allow-cancel-batch",
+            "allow-legacy-history",
+            "allow-legacy-preview",
+            "allow-legacy-import",
+            "allow-legacy-remove",
+            "allow-save-group",
+            "allow-remove-group",
+            "allow-preview-transfer",
+            "allow-apply-transfer",
+            "allow-backup-preferences",
+            "allow-save-endpoint",
+            "allow-remove-endpoint",
+            "allow-read-preferences",
+            "allow-save-preference",
+            "allow-remove-preference",
+            "allow-set-resident",
+            "allow-select-saved",
+            "allow-hide-to-tray",
+            "allow-exit-launcher",
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
+          ]
         }
       ]
     }

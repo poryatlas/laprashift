@@ -1,0 +1,200 @@
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { point, requestSample, type Sample } from './liveMonitor'
+import { explain, failedReport, savedName } from './session'
+import type { Group, Preferences } from './preferences'
+
+export type GroupView = 'list' | 'edit' | 'remove'
+export type Change = (command: string, args: Record<string, unknown>) => Promise<boolean>
+type Action = 'start' | 'restart'
+type Status = 'ready' | 'skipped' | 'failed' | 'submitted' | 'closed' | 'unconfirmed'
+interface Outcome {
+  key: string
+  error: string | null
+  pids: number[]
+  adapter: 'inherit' | 'discord' | 't3' | 'codex'
+  skydive?: boolean
+  port: number | null
+  status: Status
+}
+interface Preview { plan: number, rows: Outcome[] }
+interface Reading { key: string, sample: Sample | null, error: string | null }
+interface Props { settings: Preferences, visible: boolean, saving: boolean }
+
+export const label: Record<Status, string> = {
+  ready: '可执行', skipped: '已跳过', failed: '启动失败', submitted: '已提交启动',
+  closed: '已退出，未能重开', unconfirmed: '已请求退出，未能确认',
+}
+
+export function useOverview(props: Props, notify: (busy: boolean) => void, applied: () => void) {
+  const selected = ref<string[]>([])
+  const entries = computed(() => props.settings.entries)
+  const all = computed({
+    get: () => selected.value.length === entries.value.length,
+    set: value => { selected.value = value ? entries.value.map(entry => entry.key) : [] },
+  })
+  const live = ref(false)
+  const seconds = ref(5)
+  const revision = ref(0)
+  const readings = shallowRef(new Map<string, Reading & { cpu: number | null }>())
+  const sampling = ref(false)
+  const sampleError = ref('')
+  const lastAt = ref(0)
+
+  const work = ref<'prepare' | 'submit' | null>(null)
+  const action = ref<Action>('start')
+  const groupName = ref('')
+  const plan = ref<number | null>(null)
+  const outcomes = shallowRef<Outcome[]>([])
+  const issue = ref('')
+  const locked = computed(() => !!work.value || props.saving || !props.visible)
+  const reviewing = computed(() => plan.value !== null)
+  const ready = computed(() => outcomes.value.filter(row => row.status === 'ready').length)
+  const rows = computed(() => entries.value.map(entry => ({
+    entry,
+    name: savedName(entry.path, entry.skydive),
+    reading: readings.value.get(entry.key),
+  })))
+  const running = computed(() => rows.value.filter(row => row.reading?.sample?.processes).length)
+  const report = computed(() => outcomes.value.map(result => {
+    const entry = entries.value.find(entry => entry.key === result.key)
+    // The shared host may later be saved with a different entry point.
+    return { ...result, entry, skydive: result.skydive ?? entry?.skydive }
+  }))
+
+  function refresh() { revision.value++ }
+
+  // A single passive snapshot on entry. Repeating samples require an explicit
+  // click, and pause for preflight, confirmation, visibility changes and exit.
+  watch([() => props.visible, live, seconds, revision, work, reviewing, entries] as const,
+    ([visible, repeat, delay, rev, current, confirming, apps], prior, cleanup) => {
+      sampling.value = false
+      if (!visible || current || confirming || !apps.length) return
+      if (!repeat && prior[3] === rev && prior[6] === apps) return
+      let stale = false
+      let timer: number | undefined
+      let previous = new Map<string, Sample>()
+      async function read() {
+        if (stale) return
+        sampling.value = true
+        try {
+          const data = await invoke<Reading[]>('sample_saved')
+          if (stale) return
+          const baseline = new Map<string, Sample>()
+          const next = new Map<string, Reading & { cpu: number | null }>()
+          let at = 0
+          for (const item of data) {
+            const { sample, key } = item
+            const cpu = sample ? point(sample, previous.get(key) ?? null, delay * 1000).cpu : null
+            if (sample) {
+              at = Math.max(at, sample.at)
+              baseline.set(key, sample)
+            }
+            next.set(key, { ...item, cpu })
+          }
+          previous = baseline
+          readings.value = next
+          lastAt.value = at
+          sampleError.value = ''
+        } catch (reason) {
+          if (stale) return
+          lastAt.value = 0
+          readings.value = new Map()
+          previous.clear()
+          sampleError.value = explain(reason)
+          if (reason === 'hidden') live.value = false
+        } finally {
+          if (!stale) {
+            sampling.value = false
+            if (repeat) timer = window.setTimeout(() => requestSample(read), delay * 1000)
+          }
+        }
+      }
+      cleanup(() => {
+        stale = true
+        window.clearTimeout(timer)
+      })
+      requestSample(read)
+    }, { immediate: true })
+
+  let generation = 0
+  let expiry: number | undefined
+  function discard(id: number) {
+    void invoke('cancel_batch', { plan: id }).catch(() => {})
+  }
+  function clear() {
+    generation++
+    window.clearTimeout(expiry)
+    if (plan.value !== null) discard(plan.value)
+    plan.value = null
+    outcomes.value = []
+    groupName.value = ''
+    issue.value = ''
+  }
+  watch(() => props.visible, visible => {
+    if (!visible) {
+      live.value = false
+      if (reviewing.value || work.value === 'prepare') clear()
+    }
+  }, { flush: 'sync' })
+  onBeforeUnmount(clear)
+
+  async function prepare(kind: Action, group?: Group) {
+    if (locked.value || reviewing.value) return
+    if (group) selected.value = [...group.keys]
+    if (!selected.value.length) return
+    clear()
+    const current = generation
+    groupName.value = group?.name ?? ''
+    work.value = 'prepare'
+    notify(true)
+    action.value = kind
+    try {
+      const preview = await invoke<Preview>('prepare_batch', { keys: [...selected.value], action: kind })
+      if (generation !== current || !props.visible) {
+        discard(preview.plan)
+        return
+      }
+      plan.value = preview.plan
+      outcomes.value = preview.rows
+      expiry = window.setTimeout(() => {
+        clear()
+        issue.value = explain('stale_plan')
+      }, 120_000)
+    } catch (error) {
+      if (generation === current) issue.value = explain(error)
+    } finally {
+      work.value = null
+      notify(false)
+    }
+  }
+
+  async function submit() {
+    if (locked.value || !ready.value || plan.value === null) return
+    const id = plan.value
+    window.clearTimeout(expiry)
+    work.value = 'submit'
+    notify(true)
+    plan.value = null
+    let invalidate = true
+    try {
+      outcomes.value = await invoke<Outcome[]>('submit_batch', { plan: id })
+      selected.value = []
+    } catch (error) {
+      if (error === 'restart_cancelled' || error === 'stale_plan') invalidate = false
+      outcomes.value = []
+      issue.value = explain(failedReport(error, true).error)
+    } finally {
+      // Once submitted, any single-launch plan may also be stale.
+      if (invalidate) applied()
+      work.value = null
+      notify(false)
+      refresh()
+    }
+  }
+
+  return {
+    all, rows, running, lastAt, selected, live, seconds, refresh, sampling, sampleError,
+    action, groupName, work, locked, reviewing, ready, report, issue, clear, prepare, submit,
+  }
+}
