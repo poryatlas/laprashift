@@ -26,7 +26,11 @@ fn main() {
             assert!(!window.is_visible().unwrap());
             let done = done.clone();
             thread::spawn(move || {
-                let passed = exercise_window(&window, port, started);
+                // A failed assertion on this worker must also stop the GUI event loop.
+                let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    exercise_window(&window, port, started)
+                }))
+                .unwrap_or(false);
                 let _ = done.send(passed);
                 window.app_handle().exit(if passed { 0 } else { 1 });
             });
@@ -53,11 +57,9 @@ fn main() {
 fn exercise_window(window: &WebviewWindow, port: u16, started: Instant) -> bool {
     let codex = cfg!(windows) && std::env::args().any(|arg| arg == "--check-running-codex");
     let script = format!("({})({port}, {codex})", include_str!("native_smoke.js"));
-    if !wait_ready(window, &script, started) {
-        return false;
-    }
+    let ready = wait_ready(window, &script, started);
     #[cfg(windows)]
-    {
+    if ready {
         let mark = "(() => {document.querySelector('#app').dataset.draft='kept';return true})()";
         if !wait_ready(window, mark, Instant::now()) {
             return false;
@@ -72,7 +74,7 @@ fn exercise_window(window: &WebviewWindow, port: u16, started: Instant) -> bool 
         assert!(!window.is_visible().unwrap() && !window.is_focused().unwrap());
         println!("Hidden WebView resumed with state intact");
     }
-    true
+    ready
 }
 
 fn wait_ready(window: &WebviewWindow, script: &str, started: Instant) -> bool {
