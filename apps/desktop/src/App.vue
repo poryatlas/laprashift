@@ -352,10 +352,10 @@ async function edit() {
           </p>
           <p v-else-if="kind === 'codex' || kind === 'skydive'">共享宿主未经验证，仅可检查当前实例，不含独立 CLI。</p>
           <p v-else-if="target.t3Proxy">
-            {{ t3Edition }} · 实验性代理。分流沿用代理工具的规则。本机实测重启后恢复工作区，未验证模型请求。
+            {{ t3Edition }} · 实验性代理。分流沿用代理工具的规则。早期冷启动测试中恢复了工作区。正常重启和模型请求仍待验证。
           </p>
           <p v-else-if="target.discordProxy">
-            {{ discordEdition }} · 实验性代理。此版本实测可恢复网关会话。消息同步、更新和语音通话均未验证。
+            {{ discordEdition }} · 实验性代理。早期冷启动测试中恢复了网关会话。正常重启、消息同步、更新和语音通话均未验证。
           </p>
           <p v-else-if="kind === 'demo'">无窗口，仅核对收到的启动参数，不产生业务流量。</p>
           <p v-else-if="target.readOnly">此入口仅支持检查当前实例。版本或安装位置未经验证，无法指定代理。</p>
