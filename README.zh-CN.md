@@ -1,14 +1,22 @@
-![LapraShift](docs/assets/laprashift-banner.png)
+<img src="docs/assets/laprashift-banner.png" width="100%" alt="LapraShift · 乘龙载着训练家渡海，朝灯塔前进">
 
 # LapraShift
 
-[English](README.md) · [进展摘要](docs/progress.md) · [路线图](ROADMAP.md) · [架构](docs/architecture.md) · [参与开发](CONTRIBUTING.md)
+[English](README.md) · 简体中文 · [从源码运行](#从源码运行) · [进展摘要](docs/progress.md) · [路线图](ROADMAP.md) · [架构](docs/architecture.md) · [参与开发](CONTRIBUTING.md)
 
 让不同的桌面应用各自选择代理，系统代理保持原样。
 
+**在 Windows x64 上试用**　打开桌面窗口，选择「内置验证程序」，保留默认的「沿用原设置」，点击「仅本次启动」。结果应显示「验证程序已收到预览中的参数」。这一步只核对参数传递，无需代理、登录或管理员权限，也不会保存启动偏好。
+
 例如，Discord 沿用原设置，另一款应用通过 Mihomo 的 `127.0.0.1:10808` 访问网络。网站分流留给现有代理工具。[Chrome 专项提案](docs/chrome.md)另行评估运行中切换代理、监控内存和整理标签页。
 
-**Windows x64 0.3.0-preview.6** 在升级失败后可重试。主设置损坏时，可预览并恢复有效的手动备份，另存损坏原件。支持在应用总览保存启动组合，右键托盘只补开未运行的应用。Skydive 与 ChatGPT / Codex 共享一条启动偏好。可预览并补齐 10808 旧版预设，备份本机设置，或把旧库副本按 UTC 日汇总到独立档案。详见[使用说明](docs/windows-preview.md)和[本机验证](docs/compatibility.md#stability-preview)。
+**Windows x64 0.3.0-preview.6** 在升级失败后可重试，并会报告样本覆盖情况。「应用总览」可将已保存的应用分成最多 12 个[启动组合](docs/interaction-design.md#quick)。右键托盘可选择组合或单个应用，只补开未运行的应用。若有跳过或失败的项目，主窗口会打开供核对。详见[使用说明](docs/windows-preview.md)和[本机验证](docs/compatibility.md#stability-preview)。
+
+「[迁移与备份](docs/interaction-design.md#transfer)」可补齐旧版 `10808` 入口及识别到的 T3 Code、Discord 和 ChatGPT / Codex 预设，保留已有偏好。可在本机备份设置，撤销最近一次应用预设或恢复操作，或退回升级到 v3 前的设置。设置备份不含历史记录。
+
+**主设置损坏时，本次恢复无法撤销。** 只能用有效的手动备份替换主设置。在「迁移与备份」中点击「预览备份」，核对应用、入口和组合，再点击「恢复手动备份」并确认。程序会另存损坏原件，保留上次撤销点。
+
+归档旧版历史前，先停止旧启动台的记录。依次选择 `monitor.sqlite3` 和 `quality.sqlite3` 的副本，如有对应的 `-wal` 文件也要一起复制。预览按 UTC 日汇总的数据再导入。每类档案各保留一份，与当前统计分开。请保留原库以便查阅明细和回退。详见[验证记录与限制](docs/compatibility.md#quick-preview)。
 
 「[事件中心](docs/interaction-design.md#journal)」可在同一条时间线上对照启动、质量、流量和资源事件。按来源、级别、入口筛选，或在所选时段最近 300 条事件中搜索应用、节点和事件。启动事件仅保留本次运行的记录。详见[验证记录与限制](docs/compatibility.md#journal-preview)。
 
@@ -32,7 +40,7 @@
 
 在事件中心清空会删除本机保存的质量历史和本次运行的启动事件。本次检测的内存记录在诊断中心清空，流量与资源历史在流量历史页单独清空。已导出的文件会保留。
 
-可为 ChatGPT / Codex 保存下次启动偏好，并在总览中监控共享宿主。仅为核验通过的商店版 OpenAI.Codex 26.1218.6710.0 提供实验性冷启动。已有实例时跳过启动，不重启共享宿主，不管理独立 CLI。真实客户端冷启动和模型请求仍待隔离验证。
+ChatGPT / Codex 与 Skydive 共享一个桌面宿主，只能保存一条冷启动偏好。切换入口会同步更新托盘和相关组合。两者均要求核验通过的商店版 OpenAI.Codex 26.1218.6710.0 和已注册的 `chatgpt-desktop.exe` 别名。Skydive 还需通过应用包清单校验，启动时附加固定参数 `--open-skydive`。已有实例时跳过启动，不重启共享宿主，不管理独立 CLI。两个入口的实际冷启动和代理使用仍待隔离验证。
 
 可为 `127.0.0.1` 上的 HTTP 或 mixed 端口命名，供兼容应用共用。修改入口时，先核对引用它的应用，再确认修改。新端口在下次通过 LapraShift 冷启动时生效，运行中的应用不受影响。
 
@@ -55,7 +63,7 @@ Telegram Desktop 和普通本机 `.exe` 可沿用原设置启动。未核对的 
 
 ## 从源码运行
 
-首批目标为 Windows 和 macOS。先准备 [Tauri 原生开发环境](https://v2.tauri.app/start/prerequisites/)、rustup 和 [.node-version](.node-version) 指定的 Node.js。rustup 会自动读取 [Rust 工具链配置](rust-toolchain.toml)。在目标系统的终端里从仓库根目录执行以下命令。
+启动应用和运行内置验证程序目前需要 Windows。macOS 原生窗口提供参数预览和 TCP 端口检测。先准备 [Tauri 原生开发环境](https://v2.tauri.app/start/prerequisites/)、rustup 和 [.node-version](.node-version) 指定的 Node.js。rustup 会自动读取 [Rust 工具链配置](rust-toolchain.toml)。在目标系统的终端里从仓库根目录执行以下命令。
 
 ```sh
 cd apps/desktop

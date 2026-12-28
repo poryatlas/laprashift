@@ -1,16 +1,20 @@
-![LapraShift](docs/assets/laprashift-banner.png)
+<img src="docs/assets/laprashift-banner.png" width="100%" alt="LapraShift · Lapras carries a trainer across the sea toward a lighthouse">
 
 # LapraShift
 
-[简体中文](README.zh-CN.md) · [Progress summary (中文)](docs/progress.md) · [Roadmap](ROADMAP.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+English · [简体中文](README.zh-CN.md) · [Run from source](#run-from-source) · [Progress summary (中文)](docs/progress.md) · [Roadmap](ROADMAP.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
 Choose a local proxy for one desktop app while leaving system-wide proxy settings alone.
+
+**Try it on Windows x64.** In the native window, select **内置验证程序** (built-in verifier), leave **沿用原设置** (keep existing settings) selected and click **仅本次启动** (launch once). Look for “验证程序已收到预览中的参数” in the results. This checks argument delivery without a proxy, sign-in or administrator privileges. It saves no launch preference.
 
 For example, Discord can keep its existing settings while another app uses Mihomo on `127.0.0.1:10808`. Your proxy tool handles site routing. A separate [Chrome proposal](docs/chrome.md) explores switching proxies while Chrome runs, monitoring memory and organizing tabs.
 
 **Windows x64 0.3.0-preview.6** protects settings during failed upgrades and reports sample coverage. It includes [launch groups and tray shortcuts](docs/interaction-design.md#quick). In App Overview, organize saved apps into up to 12 groups. Right-click the tray icon to start a group or a single app. Groups appear first, followed by apps ordered by recent launch activity in this session. LapraShift rechecks each app’s identity and chosen proxy. Tray shortcuts only start apps that are currently closed. They never restart a running app. If an item is skipped or fails, the main window opens for review.
 
-[Migration and Backup](docs/interaction-design.md#transfer) can add a local `10808` endpoint and missing presets for recognized T3 Code, Discord and ChatGPT / Codex installations. Existing preferences stay in place. You can back up settings on this PC, undo the latest preset or restore operation, or return to the settings saved before upgrading to format v3. If the settings file is damaged, preview and restore a valid manual backup. LapraShift saves the damaged file separately and keeps the previous undo point. This recovery cannot itself be undone. Settings backups exclude history.
+[Migration and Backup](docs/interaction-design.md#transfer) can add a local `10808` endpoint and missing presets for recognized T3 Code, Discord and ChatGPT / Codex installations. Existing preferences stay in place. You can back up settings on this PC, undo the latest preset or restore operation, or return to the settings saved before upgrading to format v3. Settings backups exclude history.
+
+**Recovery from a damaged settings file cannot be undone.** Only a valid manual backup can replace it. In Migration and Backup, select **预览备份** (preview backup), review the apps, endpoints and groups, then select **恢复手动备份** (restore manual backup) and confirm. LapraShift saves the damaged file separately and keeps the previous undo point.
 
 To archive legacy history, stop the old launcher’s recorder and select copies of `monitor.sqlite3` and `quality.sqlite3` one at a time. Copy each matching `-wal` file alongside its database if present. Preview the UTC daily totals before importing. Each category has one local archive, separate from current statistics. Keep the originals for details and rollback. See the [verification notes and limits](docs/compatibility.md#quick-preview).
 
@@ -55,11 +59,11 @@ See the [Windows preview guide](docs/windows-preview.md), [product plan](docs/pr
 | Keep existing settings | Add no proxy flags. An app that normally follows the system proxy keeps doing so. |
 | Use a local proxy | For a compatible app, pass an HTTP proxy on IPv4 loopback. Use Mihomo's HTTP or mixed port, or another compatible listener. |
 
-A reachable port does not establish which service is listening or whether an app used it. Apps with an existing instance may ignore new arguments. See the [compatibility checklist](docs/compatibility.md) for what counts as verified.
+Replace the example `10808` with your HTTP or mixed port. SOCKS-only ports are unsupported. A reachable port does not establish which service is listening or whether an app used it. Apps with an existing instance may ignore new arguments. See the [compatibility checklist](docs/compatibility.md) for what counts as verified.
 
 ## Run from source
 
-The first targets are Windows and macOS. Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), rustup, and the Node.js version in [.node-version](.node-version). Rustup reads [rust-toolchain.toml](rust-toolchain.toml) automatically. From the repository root, run the following in a native terminal.
+App launching and the built-in verifier currently require Windows. On macOS, the native window offers argument previews and TCP port checks. Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), rustup, and the Node.js version in [.node-version](.node-version). Rustup reads [rust-toolchain.toml](rust-toolchain.toml) automatically. From the repository root, run the following in a native terminal.
 
 ```sh
 cd apps/desktop
