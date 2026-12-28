@@ -1,12 +1,10 @@
-<img src="docs/assets/laprashift-banner.png" width="100%" alt="LapraShift · Lapras carries a trainer across the sea toward a lighthouse">
+<h1 align="center"><a id="laprashift"></a><img src="docs/assets/laprashift-banner.webp" width="100%" alt="LapraShift — Lapras carries a trainer toward a lighthouse"></h1>
 
-# LapraShift
+<p align="center">LapraShift lets you choose a local proxy for a Windows app without changing the system proxy.</p>
 
-English · [简体中文](README.zh-CN.md) · [Run from source](#run-from-source) · [Progress summary (中文)](docs/progress.md) · [Roadmap](ROADMAP.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+<p align="center"><strong><a href="#run-from-source">Quick start</a></strong> · English · <a href="README.zh-CN.md">简体中文</a></p>
 
-Choose a local proxy for one desktop app while leaving system-wide proxy settings alone.
-
-**Try it on Windows x64.** In the native window, select **内置验证程序** (built-in verifier), leave **沿用原设置** (keep existing settings) selected and click **仅本次启动** (launch once). Look for “验证程序已收到预览中的参数” in the results. This checks argument delivery without a proxy, sign-in or administrator privileges. It saves no launch preference.
+**Try it on [Windows x64](docs/windows-preview.md#开始试用).** In the native window, select **内置验证程序** (built-in verifier), leave **沿用原设置** (keep existing settings) selected and click **仅本次启动** (launch once). Look for “验证程序已收到预览中的参数” in the results. This checks argument delivery without a proxy, sign-in or administrator privileges. It saves no launch preference.
 
 For example, Discord can keep its existing settings while another app uses Mihomo on `127.0.0.1:10808`. Your proxy tool handles site routing. A separate [Chrome proposal](docs/chrome.md) explores switching proxies while Chrome runs, monitoring memory and organizing tabs.
 
@@ -74,6 +72,8 @@ npm run tauri -- dev
 In the same folder, `npm run dev` serves a layout preview with native commands disabled. Use `npm test` for the Vue tests. Run `cargo test --locked -p lapra-core` at the repository root for the Rust core. The [contributing guide](CONTRIBUTING.md#desktop-checks) covers the native window test.
 
 ## Project map
+
+[Progress summary (中文)](docs/progress.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
 - [Desktop](apps/desktop) contains the Vue interface and Tauri host.
 - [Core](crates/lapra-core) builds launch arguments without starting a process.

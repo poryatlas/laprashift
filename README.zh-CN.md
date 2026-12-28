@@ -1,12 +1,10 @@
-<img src="docs/assets/laprashift-banner.png" width="100%" alt="LapraShift · 乘龙载着训练家渡海，朝灯塔前进">
+<h1 align="center"><a id="laprashift"></a><img src="docs/assets/laprashift-banner.webp" width="100%" alt="LapraShift — 乘龙载着训练家渡海，朝灯塔前进"></h1>
 
-# LapraShift
+<p align="center">LapraShift 让你为单个 Windows 应用选择本机代理，无需修改系统代理。</p>
 
-[English](README.md) · 简体中文 · [从源码运行](#从源码运行) · [进展摘要](docs/progress.md) · [路线图](ROADMAP.md) · [架构](docs/architecture.md) · [参与开发](CONTRIBUTING.md)
+<p align="center"><strong><a href="#从源码运行">快速开始</a></strong> · <a href="README.md">English</a> · 简体中文</p>
 
-让不同的桌面应用各自选择代理，系统代理保持原样。
-
-**在 Windows x64 上试用**　打开桌面窗口，选择「内置验证程序」，保留默认的「沿用原设置」，点击「仅本次启动」。结果应显示「验证程序已收到预览中的参数」。这一步只核对参数传递，无需代理、登录或管理员权限，也不会保存启动偏好。
+**在 [Windows x64](docs/windows-preview.md#开始试用) 上试用**　打开桌面窗口，选择「内置验证程序」，保留默认的「沿用原设置」，点击「仅本次启动」。结果应显示「验证程序已收到预览中的参数」。这一步只核对参数传递，无需代理、登录或管理员权限，也不会保存启动偏好。
 
 例如，Discord 沿用原设置，另一款应用通过 Mihomo 的 `127.0.0.1:10808` 访问网络。网站分流留给现有代理工具。[Chrome 专项提案](docs/chrome.md)另行评估运行中切换代理、监控内存和整理标签页。
 
@@ -74,6 +72,8 @@ npm run tauri -- dev
 在同一目录运行 `npm run dev` 可查看禁用原生能力的浏览器布局，`npm test` 可运行 Vue 测试。核心测试在仓库根目录运行 `cargo test --locked -p lapra-core`。原生窗口测试见[参与开发](CONTRIBUTING.md#desktop-checks)。
 
 ## 从哪里开始
+
+[进展摘要](docs/progress.md) · [架构](docs/architecture.md) · [参与开发](CONTRIBUTING.md)
 
 - [桌面端](apps/desktop) 包含 Vue 界面和 Tauri 原生入口。
 - [Rust 核心](crates/lapra-core) 负责参数生成和本机地址约束。
