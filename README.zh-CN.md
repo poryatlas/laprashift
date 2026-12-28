@@ -1,4 +1,4 @@
-![LapraShift](docs/assets/laprashift-banner.png)
+<img src="docs/assets/laprashift-banner.png" width="100%" alt="LapraShift · 乘龙载着训练家渡海，朝灯塔前进">
 
 # LapraShift
 

@@ -1,4 +1,4 @@
-![LapraShift](docs/assets/laprashift-banner.png)
+<img src="docs/assets/laprashift-banner.png" width="100%" alt="LapraShift · Lapras carries a trainer across the sea toward a lighthouse">
 
 # LapraShift
 

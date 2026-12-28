@@ -6,7 +6,9 @@ LapraShift's source code uses the repository's [MIT license](../LICENSE).
 
 [Pory Atlas](https://github.com/poryatlas/poryatlas/blob/faef3e520bc75c57fa13937e981eac817a015389/docs/ARTWORK.md#laprashift) adapted the silhouettes of Lapras and its trainer from [LapraShift's original icon](https://github.com/poryatlas/laprashift/blob/bea0c82d1f70e498ccd68081ea307c903e2c1eea/apps/desktop/src-tauri/icon.svg). At 36 px in the app header, the [standard SVG](../apps/desktop/src-tauri/icon.svg) keeps the trainer visible alongside Lapras's curled ear and long neck.
 
-The [README banner](assets/laprashift-banner.png) remains the original project artwork. The [0.0.1 development preview](research.md#界面演进) and [design mockups in 0.3.0-preview.6](interaction-design.md) show the earlier icon.
+Both READMEs display the [LapraShift banner](assets/laprashift-banner.png) from [Pory Atlas](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/assets/banners/lapra.png) at full width. The 2172 × 724 PNG is unchanged from the source. The [artwork catalog](https://github.com/poryatlas/poryatlas/blob/fd65c8c0832ef86fd9b7f7397616969817ee696d/docs/ARTWORK.md#credits) describes the generated background, vector foreground, lettering and seal.
+
+The [original banner](https://github.com/poryatlas/laprashift/blob/bea0c82d1f70e498ccd68081ea307c903e2c1eea/docs/assets/laprashift-banner.png) remains in the project history. The [0.0.1 development preview](research.md#界面演进) and [design mockups in 0.3.0-preview.6](interaction-design.md) show the earlier icon.
 
 To rebuild the [platform icons](../apps/desktop/src-tauri/icons), export the three SVGs from the linked catalogue with transparent backgrounds.
 
@@ -14,7 +16,7 @@ To rebuild the [platform icons](../apps/desktop/src-tauri/icons), export the thr
 - **macOS ICNS** — Use the micro artwork at 16 and 32 points and the detailed artwork at 128, 256 and 512 points. Include both 1× and 2× for each size. The 32-point 2× image uses the micro SVG at 64 px.
 - **PNG** — Export the detailed artwork at 512 × 512 px in RGBA.
 
-The banner and icons are Pokémon fan art. LapraShift is an independent community project and has no affiliation with the Pokémon rights holders. The code license grants no rights to third-party characters or trademarks.
+The banner and icons are Pokémon fan art. LapraShift is an independent community project and has no affiliation with the Pokémon rights holders. Attribution does not imply authorization. The MIT license for the code grants no rights to third-party characters or trademarks.
 
 Before distributing binaries, including preview builds, confirm the permitted use of the artwork or replace it with original assets. Check the banner, in-app mark, platform icons and screenshots together.
 
