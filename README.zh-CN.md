@@ -2,9 +2,11 @@
 
 <p align="center">LapraShift 让你为单个 Windows 应用选择本机代理，无需修改系统代理。</p>
 
-<p align="center"><strong><a href="#从源码运行">快速开始</a></strong> · <a href="README.md">English</a> · 简体中文</p>
+<p align="center"><strong><a href="docs/windows-preview.md#开始试用" title="Windows x64 预览版试用说明">快速开始</a></strong> · <a href="README.md">English</a> · 简体中文</p>
 
-**在 [Windows x64](docs/windows-preview.md#开始试用) 上试用**　打开桌面窗口，选择「内置验证程序」，保留默认的「沿用原设置」，点击「仅本次启动」。结果应显示「验证程序已收到预览中的参数」。这一步只核对参数传递，无需代理、登录或管理员权限，也不会保存启动偏好。
+**Windows x64 预览版需要 WebView2。** 解压未签名的便携版后打开 `LapraShift.exe`，也可以[从源码运行](#从源码运行)。
+
+在桌面窗口中选择「内置验证程序」，保留默认的「沿用原设置」，点击「仅本次启动」。结果应显示「验证程序已收到预览中的参数」。这一步只核对参数传递，无需代理、登录或管理员权限，也不会保存启动偏好。
 
 例如，Discord 沿用原设置，另一款应用通过 Mihomo 的 `127.0.0.1:10808` 访问网络。网站分流留给现有代理工具。[Chrome 专项提案](docs/chrome.md)另行评估运行中切换代理、监控内存和整理标签页。
 
