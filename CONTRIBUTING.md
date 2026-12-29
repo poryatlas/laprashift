@@ -2,6 +2,17 @@
 
 Small changes with reproducible evidence are welcome. English and Chinese are both welcome. For app support, start with the [compatibility procedure](docs/compatibility.md). Include the OS, app version, whether an instance was already running, and what you actually observed.
 
+## Start a change
+
+Use a short-lived topic branch for each change. If `origin` points to this repository, run `git fetch origin` to get the latest `main`. Choose one approach and adapt the example branch name and directory to your task.
+
+- In a clean checkout, run `git switch --no-track -c docs/preview origin/main`.
+- For parallel work, run `git worktree add --no-track -b docs/preview ../laprashift-preview origin/main` and work in the new directory. This leaves the current checkout untouched.
+
+Before committing, check the name and email in `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT`. If Git has no identity configured, add `-c user.name="Your Name" -c user.email="you@example.com"` after `git` for each check and the commit, using your own details.
+
+Review `git status --short --branch` and `git diff --cached` to confirm the branch and staged changes match the task. Run `git diff --cached --check` to catch whitespace errors.
+
 ## Development setup
 
 Install Git, rustup and the Node.js version in [.node-version](.node-version) with npm. Rustup uses [rust-toolchain.toml](rust-toolchain.toml) to select Rust, rustfmt and Clippy. See [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for platform details.
