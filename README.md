@@ -2,7 +2,7 @@
 
 <p align="center">LapraShift lets you choose a local proxy for a Windows app without changing the system proxy.</p>
 
-<p align="center"><strong><a href="docs/windows-preview.md#开始试用" title="Windows x64 preview guide (in Chinese)">Quick start</a></strong> · English · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong><a href="docs/windows-quick-start.md">Quick start</a></strong> · English · <a href="README.zh-CN.md">简体中文</a></p>
 
 **The Windows x64 preview requires WebView2.** Extract the unsigned portable build and open `LapraShift.exe`, or [run from source](#run-from-source).
 
