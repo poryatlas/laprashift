@@ -100,6 +100,7 @@ const errors: Record<string, string> = {
   tray_unavailable: '托盘暂不可用，窗口将保持打开。请重新打开启动台后重试。',
   saved_changed: '已保存的应用已移位或未通过身份核验。可在「应用与组合」点「重新关联」核对新版。其他应用请在「启动与检查」重新选择。',
   relink_unsupported: '此预设不支持重新关联。仅支持商店版 ChatGPT / Codex 与 Skydive、Discord Stable 和 T3 Code (Beta)。',
+  relink_expired: '重新关联预览已过期，请重新检测或选择文件。',
   relink_incompatible: '当前安装与原预设不匹配或未通过身份核验。请核对来源和路径，再到「应用与组合」重新关联。手动选择也不能跳过核验。',
   upgrade_conflict: '同一应用有多条启动偏好。请在「启动与检查」的「已保存」中核对路径、端口和组合，移除重复预设后重试。',
   settings_damaged: '本地偏好损坏，已使用默认设置。下次保存时会先备份原文件。',

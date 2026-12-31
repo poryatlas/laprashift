@@ -5,6 +5,7 @@ use super::*;
 use crate::{codex, discord, t3, target::pick_exe};
 use lapra_core::Capability;
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 use tauri::WebviewWindow;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,6 +203,41 @@ pub(crate) struct Relink {
     binding: String,
 }
 
+struct Checked {
+    path: String,
+    digest: [u8; 32],
+}
+
+pub(crate) struct PendingRelink {
+    binding: String,
+    checked: Checked,
+    created: Instant,
+}
+
+fn remember(session: &mut launch::Session, checked: Checked) -> Result<Relink> {
+    // The same file and preferences can be reviewed several times. Give each
+    // confirmation its own identity and retain the original digest natively.
+    let serial = session
+        .relink_serial
+        .checked_add(1)
+        .ok_or("saved_changed")?;
+    session.relink_serial = serial;
+    let binding = Sha256::new()
+        .chain_update(serial.to_le_bytes())
+        .chain_update(checked.digest)
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let path = checked.path.clone();
+    session.relink = Some(PendingRelink {
+        binding: binding.clone(),
+        checked,
+        created: Instant::now(),
+    });
+    Ok(Relink { path, binding })
+}
+
 fn snapshot(window: &WebviewWindow) -> Result<Preferences> {
     if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
         return Err("hidden");
@@ -225,18 +261,15 @@ fn source<'a>(prefs: &'a Preferences, key: &str) -> Result<(&'a Saved, Family)> 
     Ok((saved, family))
 }
 
-fn preview(prefs: &Preferences, saved: &Saved, family: Family, path: &Path) -> Result<Relink> {
+fn preview(prefs: &Preferences, saved: &Saved, family: Family, path: &Path) -> Result<Checked> {
     let target = saved.checked(family, path, false)?;
     if family == Family::Codex {
         codex::preflight()?;
     }
     let physical = target.binding().ok_or("relink_incompatible")?;
     let bytes = serde_json::to_vec(&(prefs, &saved.key, physical)).map_err(|_| "settings_write")?;
-    Ok(Relink {
-        binding: Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+    Ok(Checked {
+        digest: Sha256::digest(bytes).into(),
         path: target
             .path
             .to_str()
@@ -267,12 +300,7 @@ pub(crate) async fn preview_relink(
             saved.detected_path(family)?
         };
         let result = preview(&prefs, saved, family, &path)?;
-        session.relink = Some((
-            result.binding.clone(),
-            result.path.clone().into(),
-            std::time::Instant::now(),
-        ));
-        Ok(Some(result))
+        remember(session, result).map(Some)
     })
     .await
 }
@@ -281,10 +309,10 @@ fn apply(
     prefs: &mut Preferences,
     before: &Preferences,
     key: &str,
-    selected: Relink,
-    binding: &str,
+    selected: Checked,
+    digest: [u8; 32],
 ) -> Result<()> {
-    if selected.binding != binding || prefs != before {
+    if selected.digest != digest || prefs != before {
         return Err("saved_changed");
     }
     let saved = prefs
@@ -296,12 +324,16 @@ fn apply(
     Ok(())
 }
 
-fn take_selection(session: &mut launch::Session, binding: &str) -> Result<PathBuf> {
-    let (token, path, time) = session.relink.take().ok_or("saved_changed")?;
-    if token != binding || time.elapsed().as_secs() >= 120 {
-        return Err("saved_changed");
+fn take_selection(session: &mut launch::Session, binding: &str) -> Result<Checked> {
+    // A delayed confirmation for an older preview must not consume its successor.
+    let pending = session
+        .relink
+        .take_if(|pending| pending.binding == binding)
+        .ok_or("saved_changed")?;
+    if pending.created.elapsed().as_secs() >= 120 {
+        return Err("relink_expired");
     }
-    Ok(path)
+    Ok(pending.checked)
 }
 
 #[tauri::command]
@@ -312,16 +344,16 @@ pub(crate) async fn apply_relink(
     binding: String,
 ) -> Result<View> {
     launch::run(state, move |session| {
-        let path = take_selection(session, &binding)?;
+        let original = take_selection(session, &binding)?;
         let prefs = snapshot(&window)?;
         let (saved, family) = source(&prefs, &key)?;
         // Reopen the exact native selection, never a path supplied by IPC.
-        let selected = preview(&prefs, saved, family, &path)?;
+        let selected = preview(&prefs, saved, family, Path::new(&original.path))?;
         if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
             return Err("hidden");
         }
         let view = change(window.app_handle(), |next| {
-            apply(next, &prefs, &key, selected, &binding)
+            apply(next, &prefs, &key, selected, original.digest)
         })?;
         session.discard_plans();
         Ok(view)

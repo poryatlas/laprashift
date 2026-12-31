@@ -114,6 +114,25 @@ it('reviews the new image, route, groups and shared host entry before relinking 
   expect(submit).not.toHaveBeenCalled()
 })
 
+it('expires only the latest relink preview and lets the user detect again', async () => {
+  const app = await open([host])
+  await app.get('.relink').trigger('click')
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(60_000)
+  await app.get('#detect-relink').trigger('click')
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(119_999)
+  expect(app.find('#confirm-relink').exists()).toBe(true)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(app.find('#confirm-relink').exists()).toBe(false)
+  expect(app.get('.relink-panel [role="alert"]').text()).toContain('预览已过期')
+  expect(change).not.toHaveBeenCalled()
+  await app.get('#detect-relink').trigger('click')
+  await flushPromises()
+  expect(app.find('#confirm-relink').exists()).toBe(true)
+  expect(app.text()).not.toContain('预览已过期')
+})
+
 it('discards an earlier match on picker cancellation and uses only the manually verified identity', async () => {
   const manual = { path: 'D:\\Discord\\app-1.0.9999\\Discord.exe', binding: 'manual' }
   relink.mockResolvedValueOnce({ ...manual, binding: 'auto' }).mockResolvedValueOnce(null).mockResolvedValueOnce(manual)

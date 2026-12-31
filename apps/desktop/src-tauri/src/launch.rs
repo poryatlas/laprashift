@@ -254,7 +254,8 @@ enum Plan {
 #[derive(Default)]
 pub(crate) struct Session {
     watches: batch::Watches,
-    pub(crate) relink: Option<(String, std::path::PathBuf, Instant)>,
+    pub(crate) relink: Option<crate::settings::upgrade::PendingRelink>,
+    pub(crate) relink_serial: u64,
     serial: u32,
     selected: Option<(u32, Target)>,
     pub(crate) skydive: bool,

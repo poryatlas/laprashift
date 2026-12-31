@@ -164,8 +164,13 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
     try {
       const result = await invoke<RelinkPreview | null>('preview_relink', manual ? { key, manual } : { key })
       if (current !== generation) return
-      if (result) candidate.value = result
-      else relinkNotice.value = '已取消选择，启动偏好未变。'
+      if (result) {
+        candidate.value = result
+        expiry = window.setTimeout(() => {
+          candidate.value = undefined
+          issue.value = explain('relink_expired')
+        }, 120_000)
+      } else relinkNotice.value = '已取消选择，启动偏好未变。'
     } catch (error) {
       if (current === generation) issue.value = explain(error)
     } finally {
@@ -179,6 +184,7 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
     // Send only the reviewed native identity. Never send an executable path.
     const key = relinking.value
     const { binding } = candidate.value
+    window.clearTimeout(expiry)
     candidate.value = undefined
     relinkBusy.value = true
     notify(true)

@@ -41,35 +41,48 @@ fn fixture(entries: Vec<Saved>) -> Preferences {
     }
 }
 
+fn candidate() -> Checked {
+    Checked {
+        path: NEW.to_owned(),
+        digest: [1; 32],
+    }
+}
+
 #[test]
-fn only_a_fresh_single_use_selection_returns_the_exact_native_path() {
-    use std::time::{Duration, Instant};
+fn identical_previews_get_distinct_single_use_confirmations() {
     let mut session = launch::Session::default();
-    let selection = || Some(("verified".to_owned(), PathBuf::from(NEW), Instant::now()));
-    session.relink = selection();
-    assert_eq!(
-        take_selection(&mut session, "verified").unwrap(),
-        PathBuf::from(NEW)
-    );
-    assert_eq!(
-        take_selection(&mut session, "verified"),
+    let old = remember(&mut session, candidate()).unwrap();
+    let current = remember(&mut session, candidate()).unwrap();
+    assert_ne!(old.binding, current.binding);
+    assert!(matches!(
+        take_selection(&mut session, &old.binding),
         Err("saved_changed")
-    );
-    session.relink = selection();
-    assert_eq!(take_selection(&mut session, "other"), Err("saved_changed"));
+    ));
+    let original = take_selection(&mut session, &current.binding).unwrap();
+    assert_eq!(original.path, NEW);
+    assert_eq!(original.digest, candidate().digest);
+    assert!(matches!(
+        take_selection(&mut session, &current.binding),
+        Err("saved_changed")
+    ));
+}
+
+#[test]
+fn expired_and_discarded_selections_cannot_be_confirmed() {
+    let mut session = launch::Session::default();
+    let preview = remember(&mut session, candidate()).unwrap();
+    session.relink.as_mut().unwrap().created -= std::time::Duration::from_secs(120);
+    assert!(matches!(
+        take_selection(&mut session, &preview.binding),
+        Err("relink_expired")
+    ));
     assert!(session.relink.is_none());
-    session.relink = selection();
-    session.relink.as_mut().unwrap().2 -= Duration::from_secs(120);
-    assert_eq!(
-        take_selection(&mut session, "verified"),
-        Err("saved_changed")
-    );
-    session.relink = selection();
+    let next = remember(&mut session, candidate()).unwrap();
     session.discard_plans();
-    assert_eq!(
-        take_selection(&mut session, "verified"),
+    assert!(matches!(
+        take_selection(&mut session, &next.binding),
         Err("saved_changed")
-    );
+    ));
 }
 
 #[test]
@@ -126,23 +139,19 @@ fn preserving_the_key_preserves_membership_route_and_secondary_entry() {
     before.entries[1].port = None;
     before.entries[1].endpoint = None;
     let key = before.entries[0].key.clone();
-    let candidate = || Relink {
-        path: NEW.to_owned(),
-        binding: "new".into(),
-    };
     let mut prefs = before.clone();
     assert_eq!(
-        apply(&mut prefs, &before, &key, candidate(), "stale"),
+        apply(&mut prefs, &before, &key, candidate(), [2; 32]),
         Err("saved_changed")
     );
     assert_eq!(prefs, before);
     prefs.groups[0].keys.reverse();
     assert_eq!(
-        apply(&mut prefs, &before, &key, candidate(), "new"),
+        apply(&mut prefs, &before, &key, candidate(), [1; 32]),
         Err("saved_changed")
     );
     prefs = before.clone();
-    apply(&mut prefs, &before, &key, candidate(), "new").unwrap();
+    apply(&mut prefs, &before, &key, candidate(), [1; 32]).unwrap();
     before.entries[0].path = NEW.to_owned();
     assert_eq!(prefs, before);
     assert_eq!(
@@ -226,7 +235,7 @@ fn installed_updates_preserve_routes_groups_and_protection() {
         }
         let chosen = preview(&before, item, family, &target.path).unwrap();
         let confirmed = preview(&before, item, family, &family.installed().unwrap()).unwrap();
-        apply(&mut prefs, &before, &item.key, confirmed, &chosen.binding).unwrap();
+        apply(&mut prefs, &before, &item.key, confirmed, chosen.digest).unwrap();
         assert_eq!(prefs.entries[index], updated);
         prefs.put(updated).unwrap();
         assert_eq!(prefs.groups, original.groups);
