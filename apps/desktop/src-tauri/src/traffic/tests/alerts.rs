@@ -105,6 +105,7 @@ fn missing_process_and_core_recover_independently_and_without_duplicate_events()
 fn cache_bounds_optional_reads_across_failures_and_does_not_reuse_another_server() {
     let mut m = Meter::default();
     let mut cache = Cache::default();
+    let start = Instant::now();
     let mut t = Tracker::new(vec![app()], 500);
     for i in 0..=25 {
         let mut b = tick(&mut m, i, Some(data(i)));
@@ -113,15 +114,20 @@ fn cache_bounds_optional_reads_across_failures_and_does_not_reuse_another_server
             4 => None,
             _ => Some(20),
         };
-        cache.fill(&mut b, server, |id, nodes| {
-            assert_eq!(nodes, [NODE]);
-            assert_eq!(server, Some(id));
-            match i {
-                0 | 24 => Ok(BTreeMap::from([(NODE.into(), vec![(b_time(i), 800)])])),
-                12 => Err("traffic_timeout"),
-                _ => panic!("extra optional read at {i}"),
-            }
-        });
+        cache.fill_at(
+            &mut b,
+            server,
+            start + Duration::from_secs(i * 5),
+            |id, nodes| {
+                assert_eq!(nodes, [NODE]);
+                assert_eq!(server, Some(id));
+                match i {
+                    0 | 24 => Ok(BTreeMap::from([(NODE.into(), vec![(b_time(i), 800)])])),
+                    12 => Err("traffic_timeout"),
+                    _ => panic!("extra optional read at {i}"),
+                }
+            },
+        );
         assert_eq!(b.delay_error.is_some(), (12..24).contains(&i));
         assert_eq!(
             b.diagnostics.details.iter().any(|d| d.latency.is_some()),

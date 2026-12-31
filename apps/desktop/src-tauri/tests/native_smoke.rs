@@ -225,11 +225,14 @@ fn wait_ready(window: &WebviewWindow, script: &str, mut startup: Option<Instant>
 #[cfg(windows)]
 fn run_perf() {
     use std::io::{IsTerminal, Write};
-    let (hidden, monitoring) = match std::env::args().nth(2).as_deref() {
+    let scenario = std::env::args().nth(2);
+    let recovery = scenario.as_deref() == Some("recovery");
+    let (hidden, monitoring) = match scenario.as_deref() {
+        Some("recovery") => (false, false),
         Some("foreground") => (false, false),
         Some("tray") => (true, false),
         Some("monitor") => (true, true),
-        _ => panic!("expected foreground, tray or monitor"),
+        _ => panic!("expected foreground, tray, monitor or recovery"),
     };
     assert!(!std::io::stdin().is_terminal());
     assert!(std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some());
@@ -242,6 +245,10 @@ fn run_perf() {
                     let script = format!("({})({hidden})", include_str!("perf.js"));
                     assert!(wait_ready(&window, &script, None));
                     assert!(!window.is_visible().unwrap() && !window.is_focused().unwrap());
+                    if recovery {
+                        exercise_recovery(&window);
+                        return;
+                    }
                     if hidden {
                         laprashift::perf_tray(&window);
                     }
@@ -263,4 +270,30 @@ fn run_perf() {
         }
     });
     assert_eq!(code, 0);
+}
+
+#[cfg(windows)]
+fn exercise_recovery(window: &WebviewWindow) {
+    let check = |stage| {
+        let script = format!("({})({stage})", include_str!("recovery.js"));
+        assert!(wait_ready(window, &script, None), "recovery step {stage}");
+        assert!(!window.is_visible().unwrap() && !window.is_focused().unwrap());
+    };
+    check(0);
+    let traffic = laprashift::perf_traffic(window.app_handle());
+    laprashift::perf_tray(window);
+    laprashift::perf_recovery(window.app_handle(), |count| {
+        if count == 4 || count == 5 {
+            laprashift::perf_resume(window);
+            check(count);
+            if count == 4 {
+                laprashift::perf_tray(window);
+            }
+        } else if count == 6 {
+            check(count);
+        }
+    });
+    let ticks = traffic();
+    assert!(ticks >= 29, "traffic collection stalled while suspended");
+    println!("RECOVERY_DONE ticks={ticks} probes=6 alerts=1 recoveries=1");
 }

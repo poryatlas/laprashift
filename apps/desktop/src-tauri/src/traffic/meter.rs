@@ -283,6 +283,28 @@ fn amount(flow: &Flow) -> Bytes {
 }
 
 impl Meter {
+    // A pipe response can predate sleep even when tick gets a post-wake
+    // timestamp. Check the whole read, including process and delay lookups,
+    // before trusting either the result or its counters as the next baseline.
+    pub fn finish(&mut self, started: u64, ended: u64, elapsed: u64, period: u64) -> bool {
+        if let Some(reading) = &self.0 {
+            if elapsed < 2 * period
+                && (started..=ended).contains(&reading.at)
+                && ended - started < 2 * period
+                && reading
+                    .resources
+                    .samples
+                    .values()
+                    .all(|s| (reading.at..=ended).contains(&s.at))
+            {
+                return true;
+            }
+        }
+        self.0 = None;
+        self.1.discard();
+        false
+    }
+
     pub fn tick(
         &mut self,
         at: u64,

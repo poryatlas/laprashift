@@ -115,7 +115,7 @@ fn build_fixture(tray: bool) -> tauri::Result<tauri::App> {
 
 #[cfg(all(windows, feature = "native-smoke"))]
 pub use {
-    quality::perf_quality,
+    quality::{perf_quality, recovery::perf_recovery},
     traffic::perf_traffic,
     tray::{perf_resume, perf_tray, smoke::exercise_tray},
 };

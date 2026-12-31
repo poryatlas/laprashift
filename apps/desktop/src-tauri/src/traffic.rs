@@ -220,25 +220,9 @@ impl Service {
         let mut draft = None;
         let mut meter = Meter::default();
         loop {
-            let generation = {
-                let state = self.lock()?;
-                if !state.view.running {
-                    return Ok(());
-                }
-                state.tracker.generation
-            };
             let begin = Instant::now();
-            let (point, error) = sample(&mut meter);
-            let sampling_ms = begin.elapsed().as_millis() as u64;
-            {
-                // Acquire the database before state. A long range query must
-                // never block Stop or a tray status refresh on the UI thread.
-                let mut db = self.history()?;
-                if !self.commit_sample(point, error, generation, sampling_ms, |point| {
-                    db.save(&mut draft, point)
-                })? {
-                    return Ok(());
-                }
+            if !self.collect_sample(&mut meter, &mut draft, &sample, now)? {
+                return Ok(());
             }
             publish();
             let delay = period
@@ -254,6 +238,49 @@ impl Service {
                 return Ok(());
             }
         }
+    }
+
+    fn collect_sample(
+        &self,
+        meter: &mut Meter,
+        draft: &mut store::Draft,
+        sample: impl FnOnce(&mut Meter) -> (Bucket, Option<&'static str>),
+        clock: impl Fn() -> u64,
+    ) -> Result<bool> {
+        let (generation, period) = {
+            let s = self.lock()?;
+            if !s.view.running {
+                return Ok(false);
+            }
+            (s.tracker.generation, u64::from(s.view.interval) * 1000)
+        };
+        let begin = Instant::now();
+        let started = clock();
+        let (point, error) = sample(meter);
+        let ended = clock();
+        let sampling_ms = begin.elapsed().as_millis() as u64;
+        if !meter.finish(started, ended, sampling_ms, period) {
+            let mut s = self.lock()?;
+            if !s.view.running {
+                return Ok(false);
+            }
+            // The next complete sample will record the gap and new baseline.
+            // A discarded read says nothing about source health or saved apps.
+            s.tracker.interrupt();
+            s.view.health = s.tracker.health.clone();
+            s.view.elapsed = 0;
+            s.view.core_rate = None;
+            s.view.routes.clear();
+            s.view.partial = true;
+            s.view.revision += 1;
+            return Ok(true);
+        }
+        // Acquire the database before state. A long range query must
+        // never block Stop or a tray status refresh on the UI thread.
+        let mut db = self.history()?;
+        self.commit_sample(point, error, generation, sampling_ms, |point| {
+            db.save(draft, point)
+        })
     }
 
     fn commit_sample(

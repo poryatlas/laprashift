@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
 };
@@ -46,7 +46,7 @@ fn chrome_image(path: &Path) -> bool {
         && parts.next().is_some_and(|dir| dir == "google")
 }
 
-fn private_working_set(handle: &OwnedHandle) -> Option<u64> {
+pub(crate) fn private_working_set(handle: &OwnedHandle) -> Option<u64> {
     let size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
     // Older Windows versions may only fill the prefix of EX2. Never interpret
     // a missing field as zero, or substitute committed bytes or shared pages.
@@ -131,10 +131,29 @@ impl Snapshot {
     }
 }
 
+// The minute recorder uses the same snapshot as the five-second live panel.
+// Never archive counters gathered on both sides of a suspension as one point.
+fn sample_finished(
+    start: SystemTime,
+    end: SystemTime,
+    elapsed: Duration,
+) -> Result<u64, &'static str> {
+    let wall = end.duration_since(start).map_err(|_| "check_failed")?;
+    if wall.max(elapsed) >= Duration::from_secs(10) {
+        return Err("check_failed");
+    }
+    Ok(end
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "check_failed")?
+        .as_millis() as u64)
+}
+
 fn sample(visible: impl Fn() -> bool) -> Result<Sample, &'static str> {
     if !visible() {
         return Err("hidden");
     }
+    let start = SystemTime::now();
+    let timer = Instant::now();
     let mut snapshot = Snapshot::default();
     visit_processes(|name, pid| {
         snapshot.visit(name, pid, read_process);
@@ -143,10 +162,7 @@ fn sample(visible: impl Fn() -> bool) -> Result<Sample, &'static str> {
     if !visible() {
         return Err("hidden");
     }
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "check_failed")?
-        .as_millis() as u64;
+    let at = sample_finished(start, SystemTime::now(), timer.elapsed())?;
     Ok(snapshot.finish(at, unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }))
 }
 
@@ -164,6 +180,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_suspended_scan_cannot_feed_the_minute_recorder() {
+        let start = UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(
+            sample_finished(start, start + Duration::from_millis(9999), Duration::ZERO),
+            Ok(109999)
+        );
+        assert!(sample_finished(start, start + Duration::from_secs(10), Duration::ZERO).is_err());
+        assert!(sample_finished(start, start - Duration::from_millis(1), Duration::ZERO).is_err());
+        assert!(sample_finished(
+            start,
+            start + Duration::from_secs(7),
+            Duration::from_secs(12)
+        )
+        .is_err());
+    }
+
+    #[test]
     fn a_hidden_window_cannot_start_a_sample() {
         assert_eq!(sample(|| false).err(), Some("hidden"));
     }
@@ -178,8 +211,6 @@ mod tests {
     #[test]
     #[ignore = "Requires a running standard Chrome installation and Windows EX2 counters"]
     fn samples_running_chrome() -> Result<(), &'static str> {
-        use std::time::{Duration, Instant};
-
         let start = Instant::now();
         let mut previous: Option<Sample> = None;
         let mut complete = 0;

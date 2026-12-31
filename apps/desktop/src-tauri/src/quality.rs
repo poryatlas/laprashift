@@ -1,6 +1,8 @@
 //! One explicitly started check at a time. Optional local history, no client
 //! inspection, proxy configuration changes or polling thread while idle.
 mod https;
+#[cfg(feature = "native-smoke")]
+pub(crate) mod recovery;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -113,10 +115,14 @@ impl Reading {
         matches!(self.error, Some("missing" | "probe_unavailable"))
     }
 
-    fn at_completion(self, completed: u64) -> Self {
+    fn stale_at(&self, at: u64) -> bool {
         // A probe may span suspend or a wall-clock adjustment. Beyond the
         // shortest supported cadence, the result cannot describe this slot.
-        if completed < self.at || completed - self.at >= 30_000 {
+        at < self.at || at - self.at >= 30_000
+    }
+
+    fn at_completion(self, completed: u64) -> Self {
+        if self.stale_at(completed) {
             return Self::empty(completed, Some("missing"));
         }
         self
@@ -137,20 +143,37 @@ fn tcp_error(kind: std::io::ErrorKind) -> &'static str {
 fn measure(
     config: Config,
     active: impl Fn() -> bool,
-    remote: impl FnOnce(u16, Target) -> Result<u16>,
+    remote: impl FnOnce(u16, Target, &dyn Fn() -> bool) -> Result<u16>,
 ) -> Reading {
-    let mut reading = Reading::empty(now(), None);
+    measure_with(config, active, now, probe::connect, remote)
+}
+
+fn measure_with(
+    config: Config,
+    active: impl Fn() -> bool,
+    clock: impl Fn() -> u64,
+    connect: impl FnOnce(u16) -> std::io::Result<()>,
+    remote: impl FnOnce(u16, Target, &dyn Fn() -> bool) -> Result<u16>,
+) -> Reading {
+    let mut reading = Reading::empty(clock(), None);
     if !active() {
         return reading;
     }
     let started = Instant::now();
-    let tcp = probe::connect(config.port);
+    let tcp = connect(config.port);
     reading.tcp_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
     match tcp {
         Err(err) => reading.error = Some(tcp_error(err.kind())),
         Ok(()) if config.target != Target::Local && active() => {
+            // Reject a stale TCP result before opening WinHTTP. The machine
+            // can also sleep during setup, so check again just before send.
+            let at = clock();
+            if reading.stale_at(at) {
+                return Reading::empty(at, Some("missing"));
+            }
+            let may_send = || active() && !reading.stale_at(clock());
             let start = Instant::now();
-            let result = remote(config.port, config.target);
+            let result = remote(config.port, config.target, &may_send);
             reading.elapsed_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             match result {
                 Ok(code) => {
@@ -160,6 +183,11 @@ fn measure(
                         400..=599 => Some("http_status"),
                         _ => Some("unexpected_status"),
                     };
+                }
+                // With the session still running, only expiry could have
+                // cancelled the send. Stop discards the whole sample instead.
+                Err("quality_cancelled") if active() => {
+                    return Reading::empty(clock(), Some("missing"));
                 }
                 Err(error) => reading.error = Some(error),
             }
@@ -683,11 +711,7 @@ pub(crate) async fn quality_start(
             config,
             previous,
             move || publish(&handle),
-            |config, active| {
-                measure(config, active, |port, target| {
-                    https::check(port, target, active)
-                })
-            },
+            |config, active| measure(config, active, https::check),
         )?;
         publish(app);
         Ok(view)
@@ -756,7 +780,7 @@ pub fn perf_quality(app: &AppHandle) -> impl FnOnce() -> usize {
                 publish(&app);
             },
             move |config, active| {
-                let reading = measure(config, active, |_, _| unreachable!());
+                let reading = measure(config, active, |_, _, _| unreachable!());
                 if reading.tcp_ms.is_some() && reading.error.is_none() {
                     listener.accept().expect("expected our loopback connection");
                     accepted.fetch_add(1, Ordering::Relaxed);

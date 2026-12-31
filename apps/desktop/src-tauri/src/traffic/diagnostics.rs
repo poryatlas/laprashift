@@ -10,11 +10,12 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 const MAX_EVENTS: usize = 192;
 const MAX_NODES: usize = 256;
 const FRESH: u64 = 600_000;
-const REFRESH: u64 = 60_000;
+const REFRESH: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -159,22 +160,41 @@ type Delays = BTreeMap<String, (u64, u32)>;
 #[derive(Default)]
 pub(super) struct Cache {
     server: Option<u64>,
-    last: Option<u64>,
+    last_sample: Option<u64>,
+    last_read: Option<Instant>,
     samples: Delays,
     error: Option<&'static str>,
 }
 
 impl Cache {
+    pub fn discard(&mut self) {
+        *self = Self {
+            last_read: self.last_read,
+            ..Self::default()
+        };
+    }
+
     pub fn fill(
         &mut self,
         b: &mut Bucket,
         server: Option<u64>,
         read: impl FnOnce(u64, &[String]) -> Result<super::source::Delays>,
     ) {
+        self.fill_at(b, server, Instant::now(), read);
+    }
+
+    pub(super) fn fill_at(
+        &mut self,
+        b: &mut Bucket,
+        server: Option<u64>,
+        now: Instant,
+        read: impl FnOnce(u64, &[String]) -> Result<super::source::Delays>,
+    ) {
         let at = b.last;
-        if self.last.is_some_and(|last| at < last) {
-            *self = Self::default();
+        if self.last_sample.is_some_and(|last| at < last) {
+            self.discard();
         }
+        self.last_sample = Some(at);
         if self.server != server {
             // Invalidate observations on a gap, but preserve the read budget.
             self.samples.clear();
@@ -191,8 +211,13 @@ impl Cache {
         if nodes.is_empty() {
             return;
         }
-        if self.last.is_none_or(|last| at - last >= REFRESH) {
-            self.last = Some(at);
+        // Process enumeration may span sleep. Budget from the actual lookup,
+        // independently of the earlier frame timestamp and wall-clock changes.
+        if self
+            .last_read
+            .is_none_or(|last| now.saturating_duration_since(last) >= REFRESH)
+        {
+            self.last_read = Some(now);
             self.samples.clear();
             match read(id, &nodes.into_iter().collect::<Vec<_>>()) {
                 Ok(values) => {
@@ -294,6 +319,18 @@ fn recover(active: &mut Vec<Event>, log: &mut Diagnostics, kind: Kind, evt: Even
 }
 
 impl Tracker {
+    pub fn interrupt(&mut self) {
+        // After a rollback the next timestamp may still look adjacent.
+        self.failed = 0;
+        self.running.clear();
+        self.resources.clear();
+        self.health.details.clear();
+        for rule in self.health.rules.values_mut() {
+            rule.streak = 0;
+            rule.status = "waiting";
+        }
+    }
+
     pub fn new(apps: Vec<String>, limit: u32) -> Self {
         Self {
             health: Health {

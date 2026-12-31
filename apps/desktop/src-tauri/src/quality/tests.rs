@@ -101,7 +101,7 @@ pub(crate) fn archived_loopback_recovery(journal: &Journal) {
     };
     let mut session = Session::new(1, config);
     drop(listener);
-    let read = || measure(config, || true, |_, _| unreachable!());
+    let read = || measure(config, || true, |_, _, _| unreachable!());
     for _ in 0..3 {
         let p = read();
         assert!(matches!(p.error, Some("port_closed" | "port_timeout")));
@@ -178,7 +178,7 @@ fn local_connection_and_remote_result_have_distinct_evidence() {
     let sample = measure(
         config,
         || true,
-        |_, _| panic!("local must not send an HTTP request"),
+        |_, _, _| panic!("local must not send an HTTP request"),
     );
     assert!(sample.tcp_ms.is_some() && sample.elapsed_ms.is_none());
     assert_eq!(sample.error, None);
@@ -194,9 +194,10 @@ fn local_connection_and_remote_result_have_distinct_evidence() {
         let sample = measure(
             config,
             || true,
-            |port, target| {
+            |port, target, may_send| {
                 assert_eq!(target, Target::Microsoft);
                 assert_eq!(port, config.port);
+                assert!(may_send());
                 result
             },
         );
@@ -212,7 +213,7 @@ fn local_connection_and_remote_result_have_distinct_evidence() {
             checks.set(checks.get() + 1);
             checks.get() == 1
         },
-        |_, _| panic!("cancelled between phases"),
+        |_, _, _| panic!("cancelled between phases"),
     );
     assert!(cancelled.elapsed_ms.is_none());
     let (connection, _) = listener.accept().unwrap();
@@ -220,10 +221,101 @@ fn local_connection_and_remote_result_have_distinct_evidence() {
     let failed = measure(
         config,
         || true,
-        |_, _| panic!("TCP failure must block HTTPS"),
+        |_, _, _| panic!("TCP failure must block HTTPS"),
     );
     assert!(matches!(failed.error, Some("port_closed" | "port_timeout")));
     assert!(failed.elapsed_ms.is_none());
+}
+
+#[test]
+fn stale_tcp_blocks_https_setup_and_expiry_during_setup_blocks_send() {
+    use std::cell::Cell;
+
+    let config = Config {
+        target: Target::Cloudflare,
+        ..local(0)
+    };
+    for (tcp_end, send_at, expected_opens, expected_sends) in [
+        (100, 100, 1, 1),
+        (30_099, 30_099, 1, 1),
+        (30_100, 30_100, 0, 0),
+        (3_600_100, 3_600_100, 0, 0),
+        (99, 99, 0, 0),
+        (30_099, 30_100, 1, 0),
+        (100, 99, 1, 0),
+    ] {
+        let clock = Cell::new(100);
+        let (mut connects, mut opens, mut sends) = (0, 0, 0);
+        let sample = measure_with(
+            config,
+            || true,
+            || clock.get(),
+            |_| {
+                connects += 1;
+                clock.set(tcp_end);
+                Ok(())
+            },
+            |_, _, may_send| {
+                opens += 1;
+                clock.set(send_at);
+                if !may_send() {
+                    return Err("quality_cancelled");
+                }
+                sends += 1;
+                Ok(204)
+            },
+        );
+        assert_eq!(
+            (connects, opens, sends),
+            (1, expected_opens, expected_sends)
+        );
+        let mut s = Session::new(1, config);
+        s.complete(sample, None);
+        assert!(!s.running && !s.probing && !s.alert);
+        assert_eq!(s.readings.len(), 1);
+        let r = &s.readings[0];
+        if expected_sends == 0 {
+            assert_eq!(r.at, clock.get());
+            assert_eq!(r.error, Some("missing"));
+            assert!(r.tcp_ms.is_none() && r.elapsed_ms.is_none() && r.status.is_none());
+            assert_eq!(s.failures, 0);
+            assert_eq!(s.events.back().unwrap().kind, "gap");
+        } else {
+            assert_eq!((r.at, r.status, r.error), (100, Some(204), None));
+            assert!(r.tcp_ms.is_some() && r.elapsed_ms.is_some());
+        }
+    }
+}
+
+#[test]
+fn stop_during_https_setup_discards_the_probe_even_after_suspend() {
+    use std::cell::Cell;
+
+    let config = Config {
+        target: Target::Microsoft,
+        archive: true,
+        ..local(300)
+    };
+    let svc = Service::default();
+    svc.lock().unwrap().view.current = Some(Session::new(1, config));
+    let clock = Cell::new(100);
+    let result = measure_with(
+        config,
+        || svc.lock().unwrap().match_active(1),
+        || clock.get(),
+        |_| Ok(()),
+        |_, _, may_send| {
+            svc.stop(1).unwrap();
+            clock.set(30_100);
+            assert!(!may_send());
+            Err("quality_cancelled")
+        },
+    );
+    assert!(!svc.complete(1, result, |_| unreachable!()).unwrap());
+    let s = svc.view().unwrap().current.unwrap();
+    assert!(!s.running && !s.probing && s.readings.is_empty() && s.recent.is_empty());
+    assert_eq!(s.events.len(), 2);
+    assert_eq!(s.events.back().unwrap().kind, "stopped");
 }
 
 #[test]
@@ -257,7 +349,7 @@ fn local_worker_delivers_a_complete_single_sample_to_the_ui() {
         config,
         None,
         move || notify.send(()).unwrap(),
-        |c, active| measure(c, active, |_, _| unreachable!()),
+        |c, active| measure(c, active, |_, _, _| unreachable!()),
     )
     .unwrap();
     done.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -290,7 +382,7 @@ fn periodic_loopback_and_prompt_stop() {
             config,
             None,
             move || notify.send(()).unwrap(),
-            |c, active| measure(c, active, |_, _| unreachable!()),
+            |c, active| measure(c, active, |_, _, _| unreachable!()),
         )
         .unwrap();
     let id = initial.current.unwrap().id;
