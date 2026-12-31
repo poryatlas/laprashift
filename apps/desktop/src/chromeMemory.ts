@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { ref, shallowRef, watch } from 'vue'
-import { point, requestSample, type Sample } from './liveMonitor'
+import { point, requestSample, sampleDeadline, type Sample } from './liveMonitor'
 
 const interval = 5_000
 const minute = 60_000
@@ -85,8 +85,15 @@ export function useChromeMemory(props: { visible: boolean, windowCount: number, 
     async function read() {
       if (stale) return
       try {
+        const expired = sampleDeadline(2 * interval)
         const sample = await invoke<ChromeSample>('chrome_memory')
         if (stale) return
+        if (expired()) {
+          latest.value = previous = null
+          alert.value = { active: false }
+          error.value = false
+          return
+        }
         const tabs = scope() ? props.tabCount : null
         history.value = record(history.value, sample, previous, tabs)
         latest.value = previous = sample

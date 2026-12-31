@@ -41,18 +41,21 @@ beforeEach(() => {
   read.mockReset().mockResolvedValue(snapshot)
   run.mockReset().mockResolvedValue(undefined)
   mockIPC((command, args) => {
+    if (command === 'chrome_env_list') return []
     if (command === 'chrome_history') return { running: false, failed: false, points: [] }
     return command === 'chrome_status' ? read() : run(command, args)
   })
 })
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   vi.useRealTimers()
   clearMocks()
 })
 
 async function open() {
   const panel = mount(ChromeCenter, { props })
+  await panel.get('#chrome-windows').trigger('click')
   await flushPromises()
   return panel
 }
@@ -306,6 +309,73 @@ it('keeps the AI draft across unrelated updates but discards it on a revision of
   expect(run).not.toHaveBeenCalled()
 })
 
+it('opens environments and overall monitoring without accessing extension sessions', async () => {
+  const panel = mount(ChromeCenter, { props })
+  await advance(10_000)
+  expect(panel.get('#chrome-environments').attributes('aria-pressed')).toBe('true')
+  expect(panel.find('.guide').exists()).toBe(false)
+  await panel.get('#chrome-memory').trigger('click')
+  await advance(10_000)
+  expect(panel.getComponent(ChromeMemory).props().tabCount).toBe(-1)
+  expect(read).not.toHaveBeenCalled()
+  expect(run).not.toHaveBeenCalled()
+  await panel.get('#chrome-windows').trigger('click')
+  await flushPromises()
+  expect(read).toHaveBeenCalledOnce()
+})
+
+it('keeps the running schedule accessible on the basic page', async () => {
+  read.mockResolvedValueOnce({ ...snapshot, schedule: { options: { session: 41 }, review: [], token: 9 } })
+  const panel = mount(ChromeCenter, { props: { ...props, scheduleActive: true } })
+  await flushPromises()
+  expect(panel.get('.schedule-summary').text()).toContain('停止计划')
+  expect(panel.emitted('schedule')).toEqual([[9]])
+})
+
+it('offers the packaged directory only on request, with a manual copy fallback', async () => {
+  const directory = 'C:/Apps/LapraShift/chrome-extension'
+  const panel = await open()
+  await panel.get('#chrome-connect').trigger('click')
+  expect(panel.get('.connected').text()).toContain('工作 · 窗口、代理、标签页与分组')
+  expect(panel.get('.connected').text()).toContain('个人 · 仅窗口与代理')
+  expect(panel.text()).not.toContain('chrome://extensions')
+  await panel.get('.guide-choice button:last-child').trigger('click')
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce('denied')
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const [show, copy] = panel.findAll('.guide li button').slice(-2)
+  run.mockResolvedValue(directory)
+  await show.trigger('click')
+  await flushPromises()
+  expect(writeText).not.toHaveBeenCalled()
+  expect(run).toHaveBeenLastCalledWith('chrome_extension_path', { open: true })
+  await copy.trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenLastCalledWith('chrome_extension_path', { open: false })
+  expect(writeText).toHaveBeenCalledWith(directory)
+  expect(panel.text()).toContain('已复制目录路径')
+  await copy.trigger('click')
+  await flushPromises()
+  expect(panel.get<HTMLInputElement>('.directory').element.value).toBe(directory)
+  await panel.get('.guide-choice button').trigger('click')
+  expect(panel.find('.directory').exists()).toBe(false)
+})
+
+it('does not copy or display a delayed directory result after leaving the installer', async () => {
+  const panel = await open()
+  await panel.get('#chrome-connect').trigger('click')
+  await panel.get('.guide-choice button:last-child').trigger('click')
+  let finish!: (path: string) => void
+  run.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  await panel.get('.guide ol .guide-choice button:last-child').trigger('click')
+  await panel.get('#chrome-windows').trigger('click')
+  finish('private-directory')
+  await flushPromises()
+  expect(writeText).not.toHaveBeenCalled()
+  expect(panel.text()).not.toContain('private-directory')
+})
+
 it('requires explicit registration and opt-in, stops the link before allowing removal', async () => {
   const empty = { registered: false, damaged: false, listening: false, profiles: [] }
   read.mockResolvedValueOnce(empty).mockResolvedValueOnce({ ...empty, registered: true })
@@ -314,8 +384,10 @@ it('requires explicit registration and opt-in, stops the link before allowing re
   const panel = await open()
   expect(panel.get('.next-step').text()).toContain('先注册本机连接器')
   await panel.get('#chrome-tabs').trigger('click')
-  expect(panel.get('.connection').text()).toBe('连接器未注册')
+  expect(panel.get('.connection').text()).toBe('未连接')
   expect(panel.get('.next-step').text()).toContain('先注册本机连接器')
+  expect(panel.text()).not.toContain('chrome://extensions')
+  await panel.get('.guide-choice button:last-child').trigger('click')
   expect(panel.text()).toContain('chrome://extensions')
   expect(panel.text()).toContain('chrome-extension')
   expect(panel.get<HTMLButtonElement>('#chrome-link').element.disabled).toBe(true)
@@ -352,7 +424,8 @@ it('detects damage without a session change and preserves stop and removal contr
   read.mockResolvedValueOnce({ registered: true, damaged: true, listening: false, profiles: [] })
   await stop.trigger('click')
   await flushPromises()
-  expect(panel.get('.connection').text()).toBe('连接器损坏')
+  expect(panel.get('.connection').text()).toBe('未连接')
+  expect(panel.get('.guide').text()).toContain('修复本机连接器')
   expect(panel.get<HTMLButtonElement>('#chrome-link').element.disabled).toBe(true)
   await panel.get('#chrome-link').trigger('click')
   const remove = panel.get<HTMLButtonElement>('#chrome-register')

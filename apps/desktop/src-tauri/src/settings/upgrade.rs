@@ -1,5 +1,5 @@
 //! A saved key identifies a preference and its groups. A freshly verified
-//! executable binding identifies one launch, restart or monitoring interval.
+//! executable binding identifies one launch, stop or monitoring interval.
 //! No directory enumeration, file hashing or writes on preferences load.
 use super::*;
 use crate::{codex, discord, t3, target::pick_exe};
@@ -101,6 +101,15 @@ pub(crate) fn saved_t3(entries: &[Saved]) -> Result<Option<Target>> {
 }
 
 impl Saved {
+    // Display hints only. Operations must resolve and reverify the actual image.
+    pub(super) fn controls(&self) -> (bool, bool) {
+        match self.family() {
+            Some(Family::Discord | Family::T3) => (true, true),
+            Some(Family::Codex) => (true, false),
+            None => (false, false),
+        }
+    }
+
     fn family(&self) -> Option<Family> {
         Family::classify(Path::new(&self.path))
     }

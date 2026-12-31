@@ -47,8 +47,18 @@ function collectNotices(folder, title) {
 // contains the Vue SFC compiler and other packages absent from the bundle.
 const requireDesktop = createRequire(join(desktop, 'package.json'))
 const { build } = await import(pathToFileURL(requireDesktop.resolve('vite')))
+// Reproduce the exact app bundle when collecting licenses. Only the UTC
+// timestamp may come from dist. All emitted files are compared below.
+const assets = join(desktop, 'dist/assets')
+const bundles = readdirSync(assets).filter(name => /^index-[\w-]+\.js$/.test(name))
+if (bundles.length !== 1) throw new Error('Expected one Vite entry bundle')
+const stamps = read(join(assets, bundles[0])).match(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g)
+if (stamps?.length !== 1 || new Date(stamps[0]).toISOString() !== stamps[0]) {
+  throw new Error('Missing or ambiguous desktop build timestamp')
+}
 const { output } = await build({
   root: desktop, configLoader: 'runner', logLevel: 'silent',
+  define: { 'import.meta.env.LAPRASHIFT_BUILT_UTC': JSON.stringify(stamps[0]) },
   build: { write: false, license: { fileName: 'licenses.json' } },
 })
 const modules = JSON.parse(output.find(item => item.fileName === 'licenses.json').source)

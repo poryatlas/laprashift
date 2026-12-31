@@ -180,12 +180,22 @@ pub fn exercise_tray(window: &WebviewWindow, check: impl Fn(&str)) {
     window.close().unwrap();
     shown(false);
     let id = shortcuts::smoke_id(app, &entry).expect("missing native shortcut");
+    let previous_id = id.clone();
     let handle = app.clone();
     app.run_on_main_thread(move || {
         handle_menu(&handle, &id);
         handle_menu(&handle, &id);
     })
     .unwrap();
+    until("shortcut completion without restoring the launcher", || {
+        shortcuts::smoke_id(app, &entry).is_some_and(|id| id != previous_id)
+    });
+    assert!(!visible(app) && !window.is_visible().unwrap());
+    // Exercise the separate error path with a synthetic failure so there is
+    // no need to select, launch or stop a second application in this fixture.
+    let handle = app.clone();
+    app.run_on_main_thread(move || shortcuts::report_result(&handle, Ok((0, 1))))
+        .unwrap();
     shown(true);
     check("result");
     let history = block_on(journal::journal_history(window.clone(), 1)).unwrap();
@@ -199,7 +209,7 @@ pub fn exercise_tray(window: &WebviewWindow, check: impl Fn(&str)) {
     assert_eq!(launches[0].label, "跳过启动");
     assert_eq!(launches[0].detail, "应用已在运行");
     println!(
-        "Resident close and double quick command: one already-running skip, Vue result received"
+        "Double quick command stayed hidden on one already-running skip. A synthetic error reached Vue."
     );
     // A plain Show preserves the draft above. Only explicit page commands
     // should navigate, including after WebView2 has had time to suspend.

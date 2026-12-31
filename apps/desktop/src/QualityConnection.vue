@@ -1,15 +1,13 @@
 <script setup lang="ts">
-import { invoke } from '@tauri-apps/api/core'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ScanSearch } from '@lucide/vue'
 import { explain, savedName, savedPath, time } from './session'
-import type { Sample } from './liveMonitor'
+import { sampleSaved, type Sample } from './liveMonitor'
 import type { Saved } from './preferences'
 
 const props = defineProps<{
   entries: Saved[], visible: boolean, initialKey?: string, port: number | null, sessionId?: number
 }>()
-interface Reading { key: string, sample: Sample | null, error: string | null }
 const key = ref(props.initialKey ?? '')
 const selected = computed(() => props.entries.find(item => item.key === key.value))
 const sample = shallowRef<Sample>()
@@ -31,8 +29,13 @@ async function inspect() {
   const current = serial
   reading.value = true
   try {
-    const [row] = await invoke<Reading[]>('sample_saved', { key: entry.key })
+    const results = await sampleSaved({ key: entry.key })
     if (serial !== current) return
+    if (!results) {
+      issue.value = '快照已过期，请重新读取。'
+      return
+    }
+    const [row] = results
     if (!row || row.key !== entry.key || !row.sample || row.error) {
       issue.value = explain(row?.error ?? 'check_failed')
     } else {

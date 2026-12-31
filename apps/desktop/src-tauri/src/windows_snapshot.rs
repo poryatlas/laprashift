@@ -509,6 +509,12 @@ fn inspect_candidate(name: &[u16], pid: u32) -> Result<(PathBuf, Instance)> {
 }
 
 pub(crate) fn visit_processes(mut visit: impl FnMut(&[u16], u32) -> Result<()>) -> Result<()> {
+    visit_process_tree(|name, pid, _| visit(name, pid))
+}
+
+pub(crate) fn visit_process_tree(
+    mut visit: impl FnMut(&[u16], u32, u32) -> Result<()>,
+) -> Result<()> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
         return Err(process_error(unsafe { GetLastError() }));
@@ -528,7 +534,11 @@ pub(crate) fn visit_processes(mut visit: impl FnMut(&[u16], u32) -> Result<()>) 
             .iter()
             .position(|&c| c == 0)
             .ok_or("instance_unknown")?;
-        visit(&entry.szExeFile[..len], entry.th32ProcessID)?;
+        visit(
+            &entry.szExeFile[..len],
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+        )?;
         if unsafe { Process32NextW(list.as_raw_handle(), &mut entry) } == 0 {
             return match unsafe { GetLastError() } {
                 ERROR_NO_MORE_FILES => Ok(()),

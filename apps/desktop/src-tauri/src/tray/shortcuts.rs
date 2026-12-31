@@ -194,29 +194,37 @@ pub(super) fn click(app: &AppHandle, id: &str) {
                 state.last = Some(Instant::now());
             }
             let _ = rebuild(&handle, &quick);
-            let message = match result {
-                Ok((_, 0)) => return,
-                Ok((submitted, issues)) => format!(
-                    "快捷启动已提交 {submitted} 项，{issues} 项需检查。请在事件中心查看原因。"
-                ),
-                Err("busy") => "正在处理其他操作，请稍后再试。".into(),
-                Err(_) => "保存的应用或组合已变化，请重新核对。".into(),
-            };
-            restore(&handle);
-            report_issue(&handle, &message);
+            report_result(&handle, result);
         });
     });
+}
+
+pub(super) fn report_result(app: &AppHandle, result: Result<(usize, usize), &'static str>) {
+    let message = match result {
+        Ok((_, 0)) => return,
+        Ok((submitted, issues)) => {
+            format!("快捷启动已提交 {submitted} 项，{issues} 项需检查。请在事件中心查看原因。")
+        }
+        Err("busy") => "正在处理其他操作，请稍后再试。".into(),
+        Err(_) => "保存的应用或组合已变化，请重新核对。".into(),
+    };
+    restore(app);
+    report_issue(app, &message);
 }
 
 // Build and rebuild a real native menu without a tray icon or click handler.
 #[cfg(feature = "native-smoke")]
 pub(super) fn check_menu(app: &AppHandle) -> tauri::Result<bool> {
-    let menu = create(app)?;
+    // The same hidden fixture can suspend and resume more than once.
+    if app.try_state::<Shortcuts>().is_none() {
+        create(app)?;
+    }
     let quick = app.state::<Shortcuts>();
     let count = shortcuts(app).expect("in-memory settings").0.len();
     for _ in 0..2 {
         rebuild(app, &quick)?;
-        if quick.state.lock().unwrap().actions.len() != count || menu.items()?.len() != count.max(1)
+        if quick.state.lock().unwrap().actions.len() != count
+            || quick.menu.items()?.len() != count.max(1)
         {
             return Ok(false);
         }

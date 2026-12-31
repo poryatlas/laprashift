@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { invoke } from '@tauri-apps/api/core'
 import {
   ArrowRight, Boxes, ChartNoAxesCombined, ChevronRight, Compass, Network,
   PanelsTopLeft, RefreshCw, Sparkles, Stethoscope,
 } from '@lucide/vue'
-import { requestSample, type Sample } from './liveMonitor'
+import { point, requestSample, sampleSaved, type Reading } from './liveMonitor'
+import LaunchControls from './LaunchControls.vue'
+import { useLaunchState } from './launchState'
 import type { Page } from './navigation'
 import { routeName, type Preferences, type Saved } from './preferences'
 import type { QualityHint } from './quality'
@@ -29,23 +30,23 @@ async function skipGuide() {
   choose.value?.focus()
 }
 const shortcuts = [
-  { key: 'chrome', label: 'Chrome 管理', hint: '连接资料、切换代理、整理标签页', icon: PanelsTopLeft },
+  { key: 'chrome', label: 'Chrome 管理', hint: '独立环境、代理入口、资源监控', icon: PanelsTopLeft },
   { key: 'traffic', label: '流量与历史', hint: '查看应用用量、节点和记录', icon: ChartNoAxesCombined },
   { key: 'quality', label: '质量诊断', hint: '检测入口可用性、延迟和失败原因', icon: Stethoscope },
   { key: 'ai', label: 'AI 服务', hint: '选择模型、测试连接和能力', icon: Sparkles },
 ] as const
 
-interface Reading { key: string, sample: Sample | null, error: string | null }
-const readings = shallowRef<Map<string, Reading>>()
+const readings = shallowRef<Map<string, Reading & { cpu: number | null }>>()
 const reading = ref(false)
 const issue = ref('')
 const entries = computed(() => props.settings?.entries ?? [])
+const launch = useLaunchState()
 const rows = computed(() => entries.value.map(entry => {
   const result = readings.value?.get(entry.key)
   const name = savedName(entry.path, entry.skydive)
   return {
-    entry, name, shared: entry.skydive || name === codexName,
-    sample: result?.error ? null : result?.sample, error: result?.error,
+    entry, name, route: launch.route(entry.key, entry), shared: entry.skydive || name === codexName,
+    sample: result?.error ? null : result?.sample, error: result?.error, cpu: result?.cpu,
   }
 }))
 const summary = computed(() => {
@@ -72,11 +73,23 @@ function reset() {
   readings.value = undefined
   issue.value = ''
 }
-watch([() => props.visible, () => props.settings], reset, { flush: 'sync' })
+// One passive snapshot per visit. Never poll the dashboard or probe a port.
+watch([() => props.visible, entries], () => {
+  reset()
+  refresh()
+}, { immediate: true, flush: 'post' })
 onBeforeUnmount(reset)
 
+async function afterAction() {
+  reset()
+  await nextTick()
+  refresh()
+}
+
 function refresh() {
-  if (!props.visible || !entries.value.length || reading.value || props.unavailable('home')) return
+  if (!props.visible || !entries.value.length || reading.value) return
+  // Only a manual refresh has a previous snapshot from the same visit.
+  const previous = readings.value
   reset()
   const current = generation
   reading.value = true
@@ -85,8 +98,18 @@ function refresh() {
   requestSample(async () => {
     if (current !== generation) return
     try {
-      const results = await invoke<Reading[]>('sample_saved')
-      if (current === generation) readings.value = new Map(results.map(row => [row.key, row]))
+      const results = await sampleSaved()
+      if (current !== generation) return
+      if (!results) {
+        issue.value = '快照已过期，请手动刷新。'
+        return
+      }
+      readings.value = new Map(results.map(row => {
+        const before = previous?.get(row.key)
+        const cpu = row.sample && !row.error && before?.sample && !before.error
+          ? point(row.sample, before.sample, row.sample.at - before.sample.at).cpu : null
+        return [row.key, { ...row, cpu }]
+      }))
     } catch (reason) {
       if (current === generation) issue.value = reason === 'hidden' ? '窗口已收起，请恢复后手动刷新。' : explain(reason)
     } finally {
@@ -124,7 +147,7 @@ function refresh() {
     </div>
     <div class="meters">
       <button :disabled="unavailable('overview')" @click="$emit('navigate', 'overview')">
-        <Boxes :size="19" aria-hidden="true" />已保存应用<strong>{{ settings?.entries.length ?? '—' }}</strong>
+        <Boxes :size="19" aria-hidden="true" />常用应用<strong>{{ settings?.entries.length ?? '—' }}</strong>
       </button>
       <button :disabled="unavailable('overview')" @click="$emit('navigate', 'overview')">
         <PanelsTopLeft :size="19" aria-hidden="true" />启动组合<strong>{{ settings ? settings.groups?.length ?? 0 : '—' }}</strong>
@@ -135,7 +158,7 @@ function refresh() {
     </div>
     <div class="panel">
       <div class="panel-title">
-        <h2>应用状态</h2>
+        <h2>常用应用</h2>
         <button v-if="entries.length" id="home-refresh" type="button"
           :disabled="!visible || reading || unavailable('home')" @click="refresh">
           <RefreshCw :size="14" aria-hidden="true" />{{ reading ? '读取中…' : '刷新状态' }}
@@ -155,7 +178,7 @@ function refresh() {
         </ul>
       </div>
       <p v-if="!settings">尚未读取应用偏好。</p>
-      <p v-else-if="!entries.length">在「启动与检查」选择应用，保存启动偏好后即可在这里快速打开检查页。</p>
+      <p v-else-if="!entries.length">在「启动与检查」选择应用并点「加入常用」，即可在这里直接启动。</p>
       <template v-else>
         <p v-if="issue" role="alert" class="error">状态读取失败。{{ issue }}</p>
         <p v-else role="status" class="summary">
@@ -165,15 +188,15 @@ function refresh() {
             运行中 {{ summary.running }} · 未发现进程 {{ summary.stopped }} · 状态未知 {{ summary.unknown }}
           </template>
           <template v-else-if="readings">状态未知 {{ summary.unknown }} · 未取得有效快照，请核对下方原因。</template>
-          <template v-else>尚未读取。手动刷新只查看本机进程、工作集和 TCP 连接，不启动应用或探测端口。</template>
+          <template v-else>尚未读取。刷新只查看本机进程、工作集和 TCP 连接。</template>
         </p>
         <div class="home-list" :class="{ sampled: readings }">
-          <div v-for="{ entry, name, shared, sample, error } in rows" :key="entry.key" class="home-row">
+          <div v-for="{ entry, name, shared, sample, error, route, cpu } in rows" :key="entry.key" class="home-row">
             <button class="quick" type="button" :title="savedPath(entry.path)" :disabled="!visible || reading || unavailable('launch')"
               @click="error === 'saved_changed' ? emit('reselect') : emit('open', entry)">
               <span>
                 <bdi>{{ name }}</bdi>
-                <small>下次启动 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}</small>
+                <small>默认 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}</small>
                 <small v-if="error === 'saved_changed'" class="unknown">重新选择应用</small>
               </span>
               <ChevronRight :size="15" aria-hidden="true" />
@@ -183,26 +206,33 @@ function refresh() {
               <p v-else-if="!sample.processes">{{ shared ? '未发现共享宿主进程' : '未发现运行进程' }}</p>
               <template v-else>
                 <div>
-                  <strong>{{ shared ? '共享宿主运行中' : '运行中' }}</strong> · {{ sample.processes }} 个进程
-                  <small>工作集 {{ sample.workingSet == null ? '未知' : size(sample.workingSet) }}</small>
+                  <strong class="running">{{ shared ? '共享宿主运行中' : '运行中' }}</strong> · {{ sample.processes }} 个进程
+                  <small>工作集 {{ sample.workingSet == null ? '未知' : size(sample.workingSet) }}
+                    <template v-if="cpu != null"> · 平均 CPU {{ cpu.toFixed(1) }}%</template>
+                  </small>
                 </div>
                 <div>
-                  <template v-if="sample.tcpConnections == null">本机 TCP 未知</template>
-                  <template v-else>
-                    本机 TCP {{ sample.tcpConnections }} 条
-                    <template v-if="sample.ports.length">· {{ sample.ports.slice(0, 4).join('、') }}{{ sample.ports.length > 4 ? '…' : '' }}</template>
-                    <small v-if="entry.port">{{ sample.ports.includes(entry.port) ? '观察到' : '未观察到' }}下次启动端口 {{ entry.port }}</small>
-                  </template>
+                  <div class="connections">
+                    当前连接 · 本机 TCP {{ sample.tcpConnections == null ? '未知' : sample.tcpConnections + ' 条' }}
+                    <template v-if="sample.tcpConnections != null && sample.ports.length">· {{ sample.ports.slice(0, 4).join('、') }}{{ sample.ports.length > 4 ? '…' : '' }}</template>
+                  </div>
+                  <small v-if="sample.tcpConnections != null && route?.port" class="port-match">
+                    {{ sample.ports.includes(route.port) ? '观察到' : '未观察到' }}所选端口 {{ route.port }}
+                  </small>
                 </div>
-                <button v-if="entry.port" type="button" class="home-diagnose" :aria-label="'质量诊断 · ' + name"
-                  :disabled="!visible || unavailable('quality')" @click="emit('diagnose', { key: entry.key, port: entry.port, endpoint: entry.endpoint })">
+                <button v-if="route?.port" type="button" class="home-diagnose" :aria-label="'质量诊断 · ' + name"
+                  :disabled="!visible || unavailable('quality')" @click="emit('diagnose', { key: entry.key, port: route.port, endpoint: route.endpoint })">
                   质量诊断
                 </button>
               </template>
             </template>
+            <div class="controls">
+              <LaunchControls :entry="entry" :running="sample ? !!sample.processes : undefined"
+                :disabled="!visible || reading || unavailable('launch')" @refresh="afterAction" />
+            </div>
           </div>
         </div>
-        <p v-if="readings">工作集含共享内存。回环 TCP 快照可能漏掉短连接，同号端口不能证明业务请求经过代理。</p>
+        <p v-if="readings">工作集含共享内存。刷新后可查看同组进程两次快照间的平均 CPU。回环 TCP 快照可能漏掉短连接，同号端口不能证明业务请求经过代理。</p>
         <p v-if="!resources.length">
           {{ alerts ? '本次流量记录暂无资源告警，仅统计勾选采集的应用。' : '持续资源告警来自「流量与历史」中勾选采集的应用。' }}
         </p>
@@ -235,16 +265,18 @@ function refresh() {
 .resources button, .unknown { color: var(--accent); }
 .resources ul { margin: 6px 0 0; padding-left: 18px; max-height: 105px; overflow: auto; }
 .summary time { margin: 0; }
-.home-list { padding: 6px; margin: 4px -6px; max-height: 21rem; overflow: auto; }
+.home-list { padding: 6px; margin: 4px -6px; max-height: max(24rem, 55vh); overflow: auto; }
+.controls { grid-column: 1 / -1; min-width: 0; }
 .home-row { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; gap: 8px 12px;
   font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .sampled .home-row { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1.25fr) 78px; }
 .sampled .home-row + .home-row { padding-top: 9px; border-top: 1px solid var(--border); }
 .home-row p { grid-column: 2 / -1; }
+.running { display: inline-block; background: var(--selected); border-radius: 5px; padding: 1px 5px; }
 .home-row .quick { background: var(--wash); padding: 8px 11px; text-align: start; font-size: 14px; }
 .meters, .grid, .home-list { display: grid; gap: 10px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.grid, .home-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.sampled { grid-template-columns: minmax(0, 1fr); }
+.grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.home-list { grid-template-columns: minmax(0, 1fr); }
 .meters button, .grid button { justify-content: start; text-align: start; padding: 15px 17px; border-radius: 12px; gap: 12px; }
 .meters strong { margin-left: auto; font-size: 21px; font-variant-numeric: tabular-nums; }
 .grid span, .quick span { flex: 1; min-width: 0; overflow-wrap: anywhere; }

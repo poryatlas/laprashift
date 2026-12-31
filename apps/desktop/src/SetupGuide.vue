@@ -140,7 +140,7 @@ function finish() {
         <MousePointerClick aria-hidden="true" />
         <div>
           <strong>选择应用</strong>
-          <p>核对路径，选择启动方式，再点「保存启动偏好」。Telegram Desktop 请保留内置代理。</p>
+          <p>选好启动入口即可启动。想保留这个应用可点「加入常用」。Telegram Desktop 请使用内置代理。</p>
         </div>
         <button id="setup-launch" type="button" @click="emit('navigate', 'launch')">启动与检查</button>
       </div>
@@ -173,8 +173,8 @@ function finish() {
       <div class="row">
         <PanelsTopLeft aria-hidden="true" />
         <div>
-          <strong>连接 Chrome 个人资料</strong>
-          <p>在「连接与权限」注册本机连接器并允许连接，再加载包内扩展，逐份连接个人资料。标签管理需另行授权。</p>
+          <strong>Chrome 独立环境与监控</strong>
+          <p>指定代理启动、隔离账号和资源监控无需扩展。要管理现有资料或动态换代理，可在「连接与权限」安装扩展。标签管理需另行授权。</p>
         </div>
         <button id="setup-chrome" type="button" @click="emit('navigate', 'chrome')">Chrome 管理</button>
       </div>

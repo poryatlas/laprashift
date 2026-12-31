@@ -14,6 +14,8 @@ export interface Group {
   keys: string[]
 }
 export interface Saved {
+  supportsProxy?: boolean
+  canStop?: boolean
   skydive?: boolean
   key: string
   path: string

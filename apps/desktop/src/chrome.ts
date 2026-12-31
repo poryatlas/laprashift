@@ -1,5 +1,57 @@
 import { ref, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { parsePort, type Endpoint } from './preferences'
+
+export interface ChromeEnvironment {
+  id: string
+  name: string
+  port: number | null
+  endpoint: number | null
+  endpointChanged: boolean
+  status: 'stopped' | 'running' | 'unverified'
+  at: number
+  startedPort: number | null
+  processes: number | null
+  privateWorkingSet: number | null
+  cpuPercent: number | null
+  observed: boolean | null
+  endToken: string | null
+}
+
+export type EnvironmentChoice =
+  | { mode: 'inherit' | 'changed' }
+  | { mode: 'named', entry: Endpoint }
+  | { mode: 'manual', text: string }
+
+export function environmentChoice(row: ChromeEnvironment, endpoints: Endpoint[]): EnvironmentChoice {
+  if (row.endpointChanged) return { mode: 'changed' }
+  if (row.endpoint != null) {
+    const entry = endpoints.find(item => item.id === row.endpoint && item.port === row.port)
+    return entry ? { mode: 'named', entry: { ...entry } } : { mode: 'changed' }
+  }
+  return row.port == null ? { mode: 'inherit' } : { mode: 'manual', text: String(row.port) }
+}
+
+// Keep a snapshot even in a one-off draft. A removed/reassigned ID needs an explicit new choice.
+export function environmentRoute(choice: EnvironmentChoice, endpoints: Endpoint[]) {
+  if (choice.mode === 'inherit') return { port: null, endpoint: null }
+  if (choice.mode === 'manual') {
+    const port = parsePort(choice.text)
+    return port ? { port, endpoint: null } : null
+  }
+  if (choice.mode === 'named') {
+    const { id, port, name } = choice.entry
+    if (endpoints.some(item => item.id === id && item.port === port && item.name === name)) {
+      return { port, endpoint: id }
+    }
+  }
+  return null
+}
+
+export function validEnvironmentName(value: string) {
+  const name = value.trim()
+  return Array.from(name).length <= 32 && /[\p{L}\p{N}]/u.test(name) && /^[\p{L}\p{N} ._·()（）-]+$/u.test(name)
+}
 
 export interface ChromeTab {
   id: number

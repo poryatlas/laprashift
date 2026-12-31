@@ -49,6 +49,7 @@ beforeEach(() => {
   mockIPC((name, args) => {
     if (name === 'chrome_schedule_status') return null
     if (name === 'read_preferences') return prefs
+    if (name === 'sample_saved' && !Object.keys(args ?? {}).length) return [] // passive home snapshot
     if (name === 'quality_status') return { revision: 0, current: null }
     if (name === 'traffic_status') return status()
     if (name === 'traffic_history') return read(args)
@@ -89,7 +90,7 @@ it('identifies apps unavailable at recording start without exposing paths or key
   expect(app.get('.traffic .tag').text()).toBe('记录中')
 })
 
-it('does not sample on launch, binds recording to the reviewed entry and shows current routes without paths', async () => {
+it('does not record on launch, binds recording to the reviewed entry and shows current routes without paths', async () => {
   const app = await open()
   expect(app.get('.traffic .tag').text()).toBe('记录未开启')
   expect(app.get<HTMLSelectElement>('#record-interval').element.value).toBe('10')

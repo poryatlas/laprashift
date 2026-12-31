@@ -3,11 +3,15 @@ mod ai;
 #[cfg(windows)]
 mod chrome;
 #[cfg(windows)]
+mod chrome_env;
+#[cfg(windows)]
 mod chrome_memory;
 #[cfg(windows)]
 mod codex;
 #[cfg(windows)]
 mod discord;
+#[cfg(windows)]
+mod extension_folder;
 #[cfg(windows)]
 mod journal;
 #[cfg(windows)]
@@ -128,6 +132,7 @@ fn build_with_context(
         .manage(launch::batch::Gate::default())
         .setup(move |app| {
             settings::install(app, _hidden_test);
+            chrome_env::install(app, _hidden_test);
             ai::install(app, _hidden_test);
             legacy::install(app, _hidden_test);
             journal::install(app, _hidden_test);
@@ -161,6 +166,12 @@ fn build_with_context(
             chrome_memory::history::chrome_history,
             chrome_memory::history::chrome_history_control,
             chrome::chrome_status,
+            chrome_env::chrome_env_list,
+            chrome_env::chrome_env_save,
+            chrome_env::chrome_env_remove,
+            chrome_env::chrome_env_launch,
+            chrome_env::chrome_env_end,
+            extension_folder::chrome_extension_path,
             chrome::chrome_schedule,
             chrome::chrome_schedule_status,
             chrome::chrome_schedule_preview,
@@ -188,6 +199,7 @@ fn build_with_context(
             launch::sample_target,
             launch::batch::sample_saved,
             launch::batch::prepare_batch,
+            launch::batch::prepare_stop,
             launch::batch::submit_batch,
             launch::batch::cancel_batch,
             legacy::legacy_history,
@@ -203,6 +215,7 @@ fn build_with_context(
             settings::remove_endpoint,
             settings::read_preferences,
             settings::save_preference,
+            settings::save_route,
             settings::remove_preference,
             settings::select_saved,
             settings::upgrade::preview_relink,

@@ -30,7 +30,9 @@ const secondProfile = {
 const ai = { revision: 1, effortRevision: 1, effortRules: [], current: null, previous: null, connection: null, savedBases: [], libraryRevision: 1, favorites: [] }
 const report = { ok: false, scale: devicePixelRatio, clicks: 0, widths: [], overflow: [], errors: [] }
 const calls = []
-let options, schedule
+let options, schedule, running, environments
+settings.entries[0].canStop = true
+settings.entries[0].supportsProxy = true
 const at = Date.now()
 window.isTauri = true
 mockIPC((cmd, args) => {
@@ -41,7 +43,18 @@ mockIPC((cmd, args) => {
     case 'select_saved': return {
       id: 1, name: 'Example.exe', path: settings.entries[0].path, binding: args.key, supportsProxy: true,
     }
-    case 'prepare_launch': return { plan: 1, args: ['--proxy-server=http://127.0.0.1:10808'] }
+    case 'prepare_launch': return { plan: 1, args: ['--proxy-server=http://127.0.0.1:' + args.port] }
+    case 'prepare_batch':
+      check(running && args.action === 'stop' && args.keys.length === 1, 'Expected an isolated stop plan')
+      return { plan: 2, rows: [{ ...settings.entries[0], status: 'ready', pids: [123, 456], port: null }] }
+    case 'submit_batch':
+      check(args.plan === 2 && !args.force, 'Expected normal exit only')
+      running = false
+      return [{ ...settings.entries[0], status: 'closed', port: null }]
+    case 'submit_launch':
+      check(!running && args.plan === 1, 'Unexpected launch')
+      running = true
+      return { request: 'submitted', probe: 'open', error: null, at, snapshot: { tcp: true, processes: [{ pid: 123, ports: [7890] }] } }
     case 'setup_discover': return { discord: 'missing', t3: 'found', telegram: 'missing', codex: 'updated', legacy: false }
     case 'check_port': return args.port === 10808
     case 'quality_status': return { revision: 0, current: null }
@@ -53,9 +66,22 @@ mockIPC((cmd, args) => {
     case 'legacy_history': return { revision: 0, entries: [] }
     case 'sample_saved': return [{
       key: settings.entries[0].key, error: null,
-      sample: { at, processes: 3, workingSet: 1048576, tcpConnections: 2, ports: [7890] },
+      sample: { at, processes: running ? 3 : 0, workingSet: 1048576, tcpConnections: 2, ports: [7890] },
     }]
     case 'chrome_schedule_status': return schedule?.token ?? null
+    case 'chrome_env_list': return environments
+    case 'chrome_env_save':
+      environments = [{ ...args, id: 'synthetic', status: 'stopped', at, endToken: null, endpointChanged: false }]
+      return environments
+    case 'chrome_env_launch':
+      check(args.id === 'synthetic' && args.port === 7890, 'Wrong environment route')
+      environments = [{ ...environments[0], status: 'running', processes: 5, privateWorkingSet: 64000000,
+        cpuPercent: 1.2, startedPort: args.port, observed: true, endToken: 'test' }]
+      return environments
+    case 'chrome_env_end':
+      check(args.id === 'synthetic' && args.token === 'test' && !args.force, 'Wrong environment exit')
+      environments = [{ ...environments[0], status: 'stopped', endToken: null }]
+      return environments
     case 'chrome_status': return { registered: true, listening: true, profiles: [profile, secondProfile], schedule }
     case 'chrome_memory': return { at, processes: 5, cpuTicks: '42', logicalCpus: 4, privateWorkingSet: 2048, unverified: 0 }
     case 'chrome_history': return { running: false, failed: false, points: [] }
@@ -149,6 +175,8 @@ async function exercise(width, height) {
   check(innerWidth === width && innerHeight === height, 'Unexpected frame dimensions')
   localStorage.removeItem('laprashift.guide.v1')
   calls.length = 0
+  running = true
+  environments = []
   ai.current = null
   ai.previous = null
   ai.connection = null
@@ -165,10 +193,30 @@ async function exercise(width, height) {
   const compact = matchMedia('(max-width: 975px)').matches
   check(width === 975 || compact === (width < 975), 'Unexpected navigation breakpoint')
   check(compact ? rail.bottom <= main.top : rail.right <= main.left, 'Unexpected navigation placement')
-  check(!calls.includes('sample_saved'), 'Unexpected startup sampling')
+  check(calls.filter(command => command === 'sample_saved').length === 1, 'Expected one passive snapshot')
   await click('#home-refresh')
-  check(calls.filter(command => command === 'sample_saved').length === 1, 'Expected one dashboard sample')
+  check(calls.filter(command => command === 'sample_saved').length === 2, 'Expected one dashboard refresh')
   check(get('.home-row').innerText.includes('未观察到'), 'Saved route is not an observed connection')
+  const connection = get('.home-row .connections').innerText
+  await click('.home-row .once')
+  const temporary = get('.home-row .next select')
+  check(temporary.getAttribute('aria-label') === '下次启动入口', 'Running app route must apply to the next launch')
+  temporary.value = '1'
+  temporary.dispatchEvent(new Event('change', { bubbles: true }))
+  await settle()
+  check(get('.home-row .connections').innerText === connection, 'Editing the next launch changed the snapshot')
+  await click('.home-row .end-more')
+  check(get('.home-row .force') && !calls.includes('prepare_batch'), 'Opening exit options requested an exit')
+  get('.home-row .force').focus()
+  get('.home-row .force').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  await settle()
+  check(document.activeElement === get('.home-row .end-more') && !get('.home-row .force'), 'Escape must dismiss exit options')
+  await click('.home-row .end-action')
+  check(!get('.home-row dialog') && calls.filter(cmd => cmd === 'submit_batch').length === 1, 'Expected one native confirmation')
+  check(!calls.includes('submit_launch') && !calls.includes('prepare_launch') && !running, 'Stop queued an unexpected launch')
+  check(temporary.value === '1' && get('.home-row .once').checked, 'Stop discarded a temporary route')
+  await click('.home-row .start-action')
+  check(running && !get('.home-row .once').checked && get('.home-row .manual').value === '10808', 'One-off changed the default')
   await click('.home-diagnose')
   check(get('#quality-port')?.value === '10808', 'Wrong dashboard diagnosis port')
   await click('#home-page')
@@ -262,6 +310,19 @@ async function exercise(width, height) {
   check(get('#ai-current').textContent.includes('127.0.0.1:10808'), 'Route not enabled')
   await click('#resume-guide')
   await click('#setup-chrome')
+  check(get('#chrome-environments[aria-pressed="true"]') && get('#chrome-env-name'), 'Missing independent environments')
+  input('#chrome-env-name', '工作')
+  const endpoint = get('.environments .create select')
+  endpoint.value = '1'
+  endpoint.dispatchEvent(new Event('change', { bubbles: true }))
+  await settle()
+  await click('#chrome-env-create')
+  await click('.environment .launch')
+  check(get('.environment').innerText.includes('已观察到目标端口连接'), 'Environment monitor unavailable')
+  await click('.environment .end')
+  check(!get('.environment .launch').disabled, 'Environment was not left stopped')
+  check(!calls.includes('chrome_status'), 'Unexpected connection on the basic Chrome page')
+  await click('#chrome-windows')
   input('#chrome-profile-search', '阅读')
   await settle()
   check(all('.profiles button').length === 1 && get('.identity-line h2').innerText === '工作',
@@ -305,7 +366,7 @@ async function exercise(width, height) {
   check(!schedule && !get('#stop-schedule-background'), 'Schedule stop failed')
   await click('.dashboard .quick')
   check(document.activeElement === get('.identity h2') && get('#port').value === '10808', 'Favorite launch draft')
-  await click('#preferences')
+  check(get('.next select').value === 'manual' && !get('#preferences'), 'Expected one shared route selector')
   await click('#clear')
   await click('#settings-page')
   await click('#settings-resident')

@@ -41,7 +41,7 @@ fn installed_codex_controls_are_passive() {
         saved.skydive = skydive;
         for (action, reason) in [
             (Action::Start, "already_running"),
-            (Action::Restart, "restart_unsupported"),
+            (Action::Stop, "stop_unsupported"),
         ] {
             let preview = session
                 .preflight(
@@ -103,10 +103,10 @@ fn changed_image_invalidates_a_watch_and_an_already_prepared_action() {
     changed.path.push_str(".missing");
     assert!(cache.get(&changed).is_err());
     assert!(cache.0.is_empty());
-    let mut item = Item::new(saved.clone());
+    let mut item = Item::saved(&saved, Action::Stop);
     item.physical = Some("previous-build".into());
     assert_eq!(
-        item.execute(&[saved], Action::Restart),
+        item.execute(&[saved], None, Action::Stop),
         Err("target_changed")
     );
 }
@@ -125,9 +125,9 @@ fn stale_selection_and_replays_fail_closed() {
         assert!(session.preflight(&entries, invalid, Action::Start).is_err());
     }
     let first = session
-        .preflight(&entries, keys.clone(), Action::Restart)
+        .preflight(&entries, keys.clone(), Action::Stop)
         .unwrap();
-    assert_eq!(first.rows[0].error, Some("restart_unsupported"));
+    assert_eq!(first.rows[0].error, Some("stop_unsupported"));
     let second = session
         .preflight(&entries, keys.clone(), Action::Start)
         .unwrap();
@@ -142,6 +142,115 @@ fn stale_selection_and_replays_fail_closed() {
     session.batch.as_mut().unwrap().created -= Duration::from_secs(121);
     assert!(session.take_batch(third.plan).is_err());
     assert!(session.batch.is_none());
+
+    let mut item = Item::saved(&entries[0], Action::Stop);
+    item.row.status = "ready";
+    let plan = session.stage_batch(Action::Stop, vec![item]).unwrap().plan;
+    let mut pending = session.take_batch(plan).unwrap();
+    pending.created -= PLAN_LIFETIME;
+    let row = pending.execute(&[]).pop().unwrap();
+    assert_eq!(row.status, "skipped");
+    assert_eq!(row.error, Some("stale_plan"));
+}
+
+#[test]
+fn force_is_only_a_choice_on_a_pending_single_stop() {
+    assert_eq!(
+        serde_json::from_str::<Action>(r#""stop""#).unwrap(),
+        Action::Stop
+    );
+    for action in [r#""restart""#, r#""kill""#] {
+        assert!(serde_json::from_str::<Action>(action).is_err());
+    }
+    let mut session = Session::default();
+    let saved = entry(&env::current_exe().unwrap());
+    let single = [saved.clone()];
+    assert!(matches!(
+        session.preflight(&single, vec![saved.key.clone()], Action::Kill),
+        Err("invalid_selection")
+    ));
+    for action in [Action::Start, Action::Stop] {
+        let plan = session
+            .preflight(&single, vec![saved.key.clone()], action)
+            .unwrap()
+            .plan;
+        let mut pending = session.take_batch(plan).unwrap();
+        pending.choose_method(false).unwrap();
+        assert_eq!(pending.action, action);
+        if action == Action::Start {
+            assert_eq!(pending.choose_method(true), Err("invalid_selection"));
+        } else {
+            pending.choose_method(true).unwrap();
+            assert_eq!(pending.action, Action::Kill);
+        }
+    }
+    let mut other = saved.clone();
+    other.key = "other".into();
+    let keys = vec![saved.key.clone(), other.key.clone()];
+    let preview = session
+        .preflight(&[saved, other], keys, Action::Stop)
+        .unwrap();
+    let mut pending = session.take_batch(preview.plan).unwrap();
+    // The size of the original selection matters, even with one skipped row.
+    pending.items[0].row.status = "ready";
+    assert_eq!(pending.choose_method(true), Err("invalid_selection"));
+    assert_eq!(pending.action, Action::Stop);
+}
+
+#[test]
+fn stop_ignores_the_route_and_does_not_require_a_saved_selection() {
+    let mut session = Session::default();
+    let path = env::current_exe().unwrap();
+    let mut saved = entry(&path);
+    saved.port = Some(0);
+    saved.endpoint = Some(123);
+    let keys = vec![saved.key.clone()];
+    let preview = session.preflight(&[saved], keys, Action::Stop).unwrap();
+    assert_eq!(preview.rows[0].port, None);
+    assert_eq!(preview.rows[0].error, Some("stop_unsupported"));
+
+    let id = session
+        .select(Target::file(&path).unwrap(), "file")
+        .unwrap()
+        .id;
+    let preview = session.preflight_stop(id).unwrap();
+    assert_eq!(preview.rows[0].port, None);
+    assert_eq!(preview.rows[0].error, Some("stop_unsupported"));
+    assert!(session.preflight_stop(id + 1).is_err());
+    let mut pending = session.take_batch(preview.plan).unwrap();
+    let item = &mut pending.items[0];
+    assert_eq!(item.execute(&[], None, Action::Stop), Err("stale_plan"));
+    let other = (id + 1, Target::file(&path).unwrap());
+    assert_eq!(
+        item.execute(&[], Some(&other), Action::Kill),
+        Err("stale_plan")
+    );
+    assert_eq!(
+        item.execute(&[], session.selected.as_ref(), Action::Start),
+        Err("stale_plan")
+    );
+    assert!(session.target(id).is_ok());
+    let preview = session.preflight_stop(id).unwrap();
+    session
+        .select(Target::file(&path).unwrap(), "file")
+        .unwrap();
+    assert!(session.take_batch(preview.plan).is_err());
+}
+
+#[test]
+fn tray_does_not_raise_the_window_for_already_running_rows() {
+    let row = |status, error| {
+        let mut row = Item::new("test".into(), Source::Selected(0)).row;
+        row.status = status;
+        row.error = error;
+        row
+    };
+    let running = row("skipped", Some("already_running"));
+    let submitted = row("submitted", None);
+    assert_eq!(tray_counts(std::slice::from_ref(&running)), (0, 0));
+    assert_eq!(tray_counts(&[running.clone(), submitted.clone()]), (1, 0));
+    let blocked = row("skipped", Some("port_closed"));
+    assert_eq!(tray_counts(&[running, submitted, blocked]), (1, 1));
 }
 
 #[test]

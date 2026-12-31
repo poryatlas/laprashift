@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -8,6 +8,7 @@ import {
   Plane, ScanSearch, Send, ShieldCheck, SquareTerminal,
 } from '@lucide/vue'
 import { version } from '../package.json'
+import { buildInfo } from './buildInfo'
 import { pages, type Page } from './navigation'
 import { useScheduleNotice } from './scheduleNotice'
 import SetupGuide from './SetupGuide.vue'
@@ -17,6 +18,8 @@ import LaunchForm from './LaunchForm.vue'
 import Diagnostics from './Diagnostics.vue'
 import LiveMonitor from './LiveMonitor.vue'
 import NextLaunch from './NextLaunch.vue'
+import EndAction from './EndAction.vue'
+import { createLaunchState, launchKey, launchStateKey } from './launchState'
 import AppOverview from './AppOverview.vue'
 import EndpointManager from './EndpointManager.vue'
 import QualityCenter from './QualityCenter.vue'
@@ -29,12 +32,13 @@ import { useTraffic } from './traffic'
 import { useQuality, type QualityHint } from './quality'
 import { routeName, usePreferences, type Saved } from './preferences'
 import {
-  codexEdition, codexName, discordEdition, exitHint, explain, failedReport, savedName, savedPath, t3Edition,
+  codexEdition, codexName, discordEdition, exitHint, explain, failedReport, savedName, savedPath, selectionExpired, submitAttempt, t3Edition,
   type Attempt, type Kind, type Plan, type Report, type Target,
 } from './session'
 
 const desktop = isTauri()
 const windows = desktop && navigator.userAgent.includes('Windows')
+const build = buildInfo(version, import.meta.env.LAPRASHIFT_BUILT_UTC, import.meta.env.DEV)
 const { settings, saving, visible, issue, change, hide } = usePreferences(windows)
 const choices = [
   { kind: 't3', label: 'T3 Code (Beta)', hint: '实验性代理', icon: CodeXml },
@@ -52,7 +56,10 @@ const selecting = ref(false)
 const submitting = ref(false)
 const inspecting = ref(false)
 const batchBusy = ref(false)
-const busy = computed(() => selecting.value || submitting.value || saving.value || batchBusy.value)
+const acting = ref(false)
+const busy = computed(() => selecting.value || submitting.value || saving.value || batchBusy.value || acting.value)
+const launches = createLaunchState(settings, change, busy, visible, acting, changeSelection)
+provide(launchStateKey, launches)
 const page = ref<Page>(windows ? 'home' : 'launch')
 const title = computed(() => pages.find(item => item.key === page.value)?.label)
 const { schedule, uncertain, stopping, updateSchedule, stopSchedule } = useScheduleNotice(windows, visible, page)
@@ -127,22 +134,52 @@ function showQuality(hint?: QualityHint) {
   page.value = 'quality'
 }
 const monitoring = ref(false)
-const form = ref<InstanceType<typeof LaunchForm>>()
 const saved = computed(() => settings.value?.entries.find(entry => entry.key === target.value?.binding))
+const choiceKey = computed(() => target.value ? launchKey(target.value) : '')
+const route = computed(() => launches.route(choiceKey.value, saved.value))
+const pending = computed(() => launches.pending(choiceKey.value, saved.value))
 const selectedKey = ref('')
 const removing = ref('')
 const affectedGroups = computed(() => settings.value?.groups?.filter(g => g.keys.includes(removing.value)).map(g => g.name))
-const formRevision = ref(0)
-const writable = computed(() => settings.value && (!settings.value.warning || settings.value.warning === 'settings_damaged'))
+const writable = launches.writable
 const selectionError = ref('')
 const attempt = ref<Attempt | null>(null)
 const observation = ref<Report | null>(null)
-const retryPort = ref<number | null>(null)
+const demoPort = ref<number | null>(null)
+const endMessage = ref('')
+let awaitingExitCheck: Target | null = null
 const blocked = ref('')
 const inspectOnly = computed(() => !!blocked.value || target.value?.running || target.value?.readOnly)
 const identity = ref<HTMLElement>()
+const diagnosticRoute = computed(() => attempt.value ?? route.value)
+const desktopLaunch = computed(() => (target.value?.discordProxy || target.value?.t3Proxy)
+  && attempt.value?.report.request === 'submitted' && !selectionExpired(attempt.value.report.error))
+// Electron often has only its main process when submission returns. Take one
+// delayed snapshot on the visible detail page. An explicit inspection wins.
+watch(attempt, (submitted, _, onCleanup) => {
+  const port = submitted?.port
+  if (!desktopLaunch.value || !port || !submitted
+    || submitted.report.snapshot?.processes.some(p => p.ports.includes(port))) return
+  const timer = setTimeout(() => {
+    if (visible.value && page.value === 'launch' && !monitoring.value && !observation.value
+      && submitted === attempt.value) void inspect()
+  }, 4000)
+  onCleanup(() => clearTimeout(timer))
+})
+const canEnd = computed(() => {
+  const current = target.value
+  if (!current || current.readOnly || !(current.t3Proxy || current.discordProxy)
+    || selectionExpired(attempt.value?.report.error)) return false
+  const latest = observation.value ?? attempt.value?.report
+  return latest ? !!latest.snapshot?.processes.length : current.running
+})
 
 function changeSelection(selected: Target | null = null, source: Kind | null = null) {
+  awaitingExitCheck = null
+  if (desktopLaunch.value && !saved.value && route.value && attempt.value
+    && route.value.port === attempt.value.port && route.value.endpoint === attempt.value.endpoint) {
+    launches.clear(choiceKey.value)
+  }
   target.value = selected && ((source === 'codex' || source === 'skydive') && !selected.codexProxy
     ? { ...selected, readOnly: true, binding: null }
     : { ...selected })
@@ -155,7 +192,8 @@ function changeSelection(selected: Target | null = null, source: Kind | null = n
   selectedKey.value = ''
   removing.value = ''
   monitoring.value = false
-  retryPort.value = selected?.supportsProxy ? saved.value?.port ?? null : null
+  demoPort.value = null
+  endMessage.value = ''
 }
 
 async function clear() {
@@ -201,23 +239,15 @@ function reselectEntry() {
 }
 
 function openEntry(entry: Saved) {
-  page.value = 'launch'
+  if (busy.value) return
+  changeSelection()
   void select('file', entry)
 }
 
-watch(saved, (current, previous) => {
-  if (page.value === 'endpoints' && current?.endpoint && current.key === previous?.key && current.port !== previous.port) {
-    retryPort.value = current.port
-    formRevision.value++
-  }
-})
-
-async function saveNext(port: number | null, endpointId?: number) {
-  if (!target.value?.binding || busy.value) return
-  if (await change('save_preference', { id: target.value.id, port, ...(endpointId == null ? {} : { endpointId }) })) {
-    retryPort.value = port
-    formRevision.value++
-  }
+function diagnose() {
+  if (!diagnosticRoute.value) return
+  const { port, endpoint } = diagnosticRoute.value
+  showQuality({ key: saved.value?.key, port, endpoint })
 }
 
 async function toggleResident(event: Event) {
@@ -239,10 +269,6 @@ async function removeSaved(key: string) {
   if (busy.value || !await change('remove_preference', { key })) return
   removing.value = ''
   if (selectedKey.value === key) changeSelection()
-  else if (target.value?.binding === key) {
-    retryPort.value = null
-    formRevision.value++
-  }
 }
 
 async function inspect() {
@@ -251,7 +277,20 @@ async function inspect() {
   inspecting.value = true
   try {
     const result = await invoke<Report>('inspect_target', { id: current.id })
-    if (current === target.value) observation.value = result
+    if (current !== target.value) return
+    observation.value = result
+    // A failed post-exit read can be retried manually. An observed replacement
+    // ends that recovery path even if the TCP counters were unavailable.
+    if (awaitingExitCheck === current && result.snapshot) {
+      if (result.snapshot.processes.length) {
+        endMessage.value = '原实例已退出，发现新的运行实例。'
+        awaitingExitCheck = null
+      } else if (!result.error) {
+        awaitingExitCheck = null
+        current.running = false
+        observation.value = null
+      }
+    }
   } catch (error) {
     if (current === target.value) observation.value = failedReport(error, false)
   } finally {
@@ -259,14 +298,30 @@ async function inspect() {
   }
 }
 
-async function launch({ plan, ...preview }: Plan, port: number | null) {
+async function afterEnd(message: string, closed: boolean) {
+  endMessage.value = message
+  if (closed && target.value) {
+    awaitingExitCheck = target.value
+    // Retire the old request immediately. Keep starting blocked until the
+    // selected path has been checked, including after a transient error.
+    target.value.running = true
+    attempt.value = null
+    observation.value = null
+  }
+  await inspect()
+}
+
+async function launch(plan: Plan, port: number | null) {
   if (!target.value || busy.value || inspectOnly.value || attempt.value) return
+  const selected = kind.value === 'demo' ? { port, endpoint: null } : route.value
+  if (!selected || port !== selected.port || pending.value) return
+  endMessage.value = ''
   submitting.value = true
   try {
-    const report = await invoke<Report>('submit_launch', { plan })
-    attempt.value = { report, ...preview, port }
-  } catch (error) {
-    attempt.value = { report: failedReport(error, true), ...preview, port }
+    attempt.value = await submitAttempt(plan, selected, launches.label(selected))
+    // Keep the unsaved desktop form available while reviewing the result.
+    // Only a saved app has a default to restore after a one-off override.
+    if (!desktopLaunch.value || saved.value) launches.submitted(choiceKey.value, attempt.value)
   } finally {
     submitting.value = false
   }
@@ -275,7 +330,11 @@ async function launch({ plan, ...preview }: Plan, port: number | null) {
 async function edit() {
   if (!target.value || target.value.readOnly || busy.value || inspecting.value) return
   if (target.value.codexProxy && inspectOnly.value) return
-  retryPort.value = attempt.value ? attempt.value.port : saved.value?.port ?? null
+  if (attempt.value) {
+    if (kind.value === 'demo') demoPort.value = attempt.value.port
+    else launches.retry(choiceKey.value, saved.value, attempt.value)
+  }
+  endMessage.value = ''
   target.value.running = false
   blocked.value = ''
   observation.value = null
@@ -301,7 +360,7 @@ async function edit() {
         </button>
       </template>
     </nav>
-    <small class="build-label">Windows · {{ version }}</small>
+    <small class="build-label" :title="build.details">{{ build.label }}</small>
   </aside>
   <main>
     <div class="heading">
@@ -312,7 +371,7 @@ async function edit() {
             @change="toggleResident" />
           关闭时留在托盘
         </label>
-        <button id="hide" type="button" :disabled="batchBusy" @click="hide">
+        <button id="hide" type="button" :disabled="batchBusy || acting" @click="hide">
           <PanelBottomClose aria-hidden="true" :size="16" />收起到托盘
         </button>
         <button id="quit" type="button" :disabled="busy" @click="exitLauncher">
@@ -351,13 +410,13 @@ async function edit() {
       </label>
       <p v-else>托盘不可用，关闭窗口将退出。</p>
       <h2>本机配置</h2>
-      <p>仅为所选应用设置下次启动方式。代理规则由现有代理工具管理。AI 服务由你手动配置，所有任务共用一个默认模型。</p>
+      <p>每个应用可单独选择启动入口。代理规则由现有代理工具管理。AI 服务由你手动配置，所有任务共用一个默认模型。</p>
       <div class="settings-links">
         <button type="button" id="reopen-guide" :disabled="busy" @click="navigate('setup')">打开使用引导</button>
         <button type="button" :disabled="unavailable('transfer')" @click="navigate('transfer')">迁移与备份</button>
         <button type="button" :disabled="unavailable('ai')" @click="navigate('ai')">管理 AI 服务</button>
       </div>
-      <small>LapraShift · Windows · {{ version }}</small>
+      <small>LapraShift · Windows · {{ build.details }}</small>
     </section>
     <div v-if="page !== 'traffic' && (traffic.stale || traffic.active || traffic.state?.error)" class="quality-notice traffic-notice">
       <span v-if="traffic.stale" class="error" role="alert">流量记录状态未知，请刷新。</span>
@@ -385,10 +444,10 @@ async function edit() {
     <TrafficHistory v-if="page === 'traffic'" :traffic="traffic" :settings="settings" :visible="visible" />
     <JournalCenter v-if="page === 'journal'" :visible="visible" :entries="settings?.entries ?? []" />
     <AiSettings v-if="page === 'ai'" :visible="visible" @busy="batchBusy = $event" />
-    <ChromeCenter @schedule="updateSchedule" v-if="page === 'chrome'" :visible="visible" :endpoints="settings?.endpoints ?? []" @busy="batchBusy = $event" @ai="showAi" />
+    <ChromeCenter @schedule="updateSchedule" v-if="page === 'chrome'" :schedule-active="schedule != null" :visible="visible" :endpoints="settings?.endpoints ?? []" @busy="batchBusy = $event" @ai="showAi" />
     <TransferCenter v-if="page === 'transfer' && settings" :settings="settings" :visible="visible"
-      :saving="saving" :change="change" @applied="changeSelection()" />
-    <AppOverview :change="change" v-if="page === 'overview' && settings" :settings="settings" :visible="visible" :saving="saving"
+      :saving="saving" :change="change" @applied="launches.reset(); changeSelection()" />
+    <AppOverview :change="change" v-if="page === 'overview' && settings" :settings="settings" :visible="visible" :saving="saving || acting"
       @busy="batchBusy = $event" @open="openEntry" @applied="changeSelection()" @add="page = 'launch'" />
     <EndpointManager v-if="page === 'endpoints'" :settings="settings" :busy="busy" :change="change"
       @diagnose="showQuality({ endpoint: $event.id, port: $event.port })" />
@@ -400,7 +459,7 @@ async function edit() {
             <button :title="savedPath(entry.path)" type="button" :aria-pressed="entry.key === selectedKey"
               :disabled="busy" @click="select('file', entry)">
               <span>{{ savedName(entry.path, entry.skydive) }}
-                <small>下次 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}</small>
+                <small>默认 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}</small>
               </span>
             </button>
             <button type="button" :disabled="busy" aria-label="移除启动偏好" title="移除启动偏好"
@@ -433,7 +492,10 @@ async function edit() {
         <div v-else-if="target" class="identity">
           <div>
             <h2 ref="identity" tabindex="-1">{{ target.skydive ? 'Skydive' : target.codexProxy ? codexName : target.name }}</h2>
-            <bdi class="path" dir="ltr">{{ target.path }}</bdi>
+            <details :open="target.readOnly || !!selectionError || !!attempt?.report.error || !!observation?.error">
+              <summary>程序路径</summary>
+              <bdi class="path" dir="ltr">{{ target.path }}</bdi>
+            </details>
           </div>
           <button type="button" id="clear" :disabled="busy" @click="clear">取消选择</button>
           <p v-if="target.codexProxy">
@@ -457,28 +519,34 @@ async function edit() {
         <div v-else-if="windows" class="intro">
           <MousePointerClick aria-hidden="true" :size="23" />
           <div>
-            <h2>选择应用后核对路径</h2>
-            <p>保存下次启动偏好，或查看运行中应用的资源和本机连接。</p>
+            <h2>选择应用和启动入口</h2>
+            <p>可以直接启动、加入常用，或检查运行中应用的资源和本机连接。</p>
           </div>
         </div>
         <p v-else-if="!desktop">选择、启动和检查应用需要 Windows 桌面版。</p>
         <p v-else>可在此预览参数和检测端口。选择与启动应用暂仅支持 Windows。</p>
 
         <div v-if="target && kind !== 'demo'" v-show="!selecting" class="tools">
-          <NextLaunch v-if="target.binding && writable" :key="target.id + ':' + formRevision"
-            :target="target" :saved="saved" :busy="busy" :draft="form?.port" :endpoints="settings?.endpoints" @save="saveNext" />
           <button id="monitor" type="button" :disabled="busy || inspecting" :aria-pressed="monitoring"
             @click="monitoring = !monitoring">
             <Activity aria-hidden="true" :size="16" />{{ monitoring ? '返回启动与检查' : '实时监控' }}
           </button>
-          <button id="diagnose" type="button" :disabled="busy || inspecting || quality.busy"
-            @click="showQuality({ key: saved?.key, port: attempt?.port ?? form?.port ?? saved?.port, endpoint: saved?.endpoint })">
+          <button id="diagnose" type="button" :disabled="busy || inspecting || quality.busy || !diagnosticRoute?.port"
+            :title="diagnosticRoute?.port ? undefined : '选择有效的本机代理端口后可诊断连接'"
+            @click="diagnose">
             <Stethoscope aria-hidden="true" :size="16" />连接诊断
           </button>
         </div>
         <LiveMonitor v-if="target && monitoring" :key="target.id" :target="target"
           :visible="visible && page === 'launch'" :saved-port="saved?.port" @ai="showAi" />
-        <div v-show="!monitoring && !selecting" class="launch-area">
+        <div v-if="!target || page === 'launch'" v-show="!monitoring && !selecting" class="launch-area">
+        <NextLaunch v-if="target && !target.readOnly && kind !== 'demo'"
+          :target="target" :entry="saved" :disabled="busy" :attempt="desktopLaunch ? null : attempt"
+          :submitted="desktopLaunch ? attempt : null" />
+        <div v-if="target && (canEnd || endMessage)" class="actions">
+          <p v-if="endMessage" role="status">{{ endMessage }}</p>
+          <EndAction v-if="canEnd" :target="target" :disabled="busy || inspecting" @refresh="afterEnd" />
+        </div>
         <Diagnostics v-if="target && (observation || attempt)" :key="target.id"
           :target="target" :demo="kind === 'demo'" :attempt="attempt" :observation="observation"
           :busy="busy || inspecting" :inspecting="inspecting" :blocked="blocked" @inspect="inspect" @edit="edit" />
@@ -492,8 +560,9 @@ async function edit() {
             <ScanSearch aria-hidden="true" :size="17" />{{ inspecting ? '检查中…' : '仅检查当前实例' }}
           </button>
         </div>
-        <LaunchForm v-else ref="form" :key="String(target?.id) + ':' + formRevision" :target="target" :busy="busy" :submitting="submitting"
-          :initial-port="retryPort" @launch="launch" @running="target && (target.running = true)" @blocked="blocked = $event"
+        <LaunchForm v-else :key="target?.id" :target="target" :busy="busy || !visible" :submitting="submitting" :defer="!!endMessage"
+          :tool="!target || kind === 'demo'" :initial-port="demoPort" :route="route" :pending="pending"
+          @launch="launch" @running="target && (target.running = true)" @blocked="blocked = $event"
           @reselect="selectionFailed" />
         </div>
       </div>

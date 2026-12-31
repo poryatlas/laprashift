@@ -20,6 +20,27 @@ type Point = Pick<Sample, 'at' | 'workingSet' | 'processes' | 'tcpConnections'> 
   gap: boolean
 }
 
+// A visible document may sleep without a visibility event. A delayed native
+// reply can carry a fresh completion timestamp but pre-sleep counters.
+export function sampleDeadline(limitMs: number) {
+  const started = Date.now()
+  const monotonic = performance.now()
+  return () => {
+    const elapsed = Date.now() - started
+    return elapsed < 0 || elapsed >= limitMs || performance.now() - monotonic >= limitMs
+  }
+}
+
+export interface Reading { key: string, sample: Sample | null, error: string | null }
+
+export async function sampleSaved(options: { key?: string, limitMs?: number } = {}) {
+  const expired = sampleDeadline(options.limitMs ?? 30_000)
+  const results = options.key === undefined
+    ? await invoke<Reading[]>('sample_saved')
+    : await invoke<Reading[]>('sample_saved', { key: options.key })
+  return expired() ? null : results
+}
+
 export function point(sample: Sample, previous: Sample | null, intervalMs: number): Point {
   const { at, processes, workingSet, tcpConnections, cpuTicks, logicalCpus, identity } = sample
   const current: Point = { at, processes, workingSet, tcpConnections, cpu: null, gap: true }
@@ -115,8 +136,14 @@ export function useLiveMonitor(props: { target: Target, visible: boolean }) {
 
       async function read() {
         try {
+          const expired = sampleDeadline(2 * delay * 1000)
           const sample = await invoke<Sample>('sample_target', { id })
           if (stale) return
+          if (expired()) {
+            latest.value = baseline = null
+            error.value = '采样中断，等待下一次采样。'
+            return
+          }
           points.value = append(points.value, point(sample, baseline, delay * 1000))
           latest.value = baseline = sample
           error.value = ''

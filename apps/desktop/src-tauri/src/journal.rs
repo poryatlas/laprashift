@@ -1,12 +1,12 @@
 //! Unified read model. Only explicitly archived quality probes go to this DB.
-//! Launch attempts are bounded in memory, flow events stay in their own store.
+//! Launch and exit attempts are bounded in memory. Flows stay in their own store.
 mod report;
 mod store;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    launch,
+    launch::{self, batch::Action},
     quality::{self, Target},
     traffic, tray,
 };
@@ -151,6 +151,18 @@ pub(crate) fn install(app: &tauri::App, hidden: bool) {
 impl Journal {
     #[cfg(feature = "native-smoke")]
     pub(crate) fn perf_archive(&self) -> impl FnOnce() -> usize {
+        let read = self.perf_probes();
+        move || {
+            let points = read();
+            assert!(points
+                .iter()
+                .all(|point| point.failure.is_none() && !point.gap));
+            points.len()
+        }
+    }
+
+    #[cfg(feature = "native-smoke")]
+    pub(crate) fn perf_probes(&self) -> impl FnOnce() -> Vec<Probe> {
         // Only the hidden fixture has no user path. Use a new file inside
         // the sampler-owned profile, never the desktop archive.
         assert!(self.root.is_none());
@@ -161,10 +173,7 @@ impl Journal {
         move || {
             let (points, truncated) = store::Archive::new(Some(path)).read(0, now()).unwrap();
             assert!(!truncated && !points.is_empty());
-            assert!(points
-                .iter()
-                .all(|point| point.failure.is_none() && !point.gap));
-            points.len()
+            points
         }
     }
 
@@ -205,6 +214,7 @@ impl Journal {
                 s.launches
                     .iter()
                     .rev()
+                    .filter(|e| e.source == Source::Launch)
                     .filter_map(|e| e.app.clone())
                     .collect()
             })
@@ -214,7 +224,7 @@ impl Journal {
         &self,
         app: Option<String>,
         port: Option<u16>,
-        restart: bool,
+        action: Action,
         skydive: bool,
         status: &str,
         error: Option<&str>,
@@ -230,7 +240,7 @@ impl Journal {
                 now(),
                 app,
                 port,
-                restart,
+                action,
                 skydive,
                 status,
                 error,
@@ -394,8 +404,8 @@ pub(crate) async fn journal_clear(window: WebviewWindow, revision: u64) -> Resul
         if window.state::<quality::Service>().archiving(){return Err("journal_busy");}
         let journal=window.state::<Journal>();
         if journal.lock()?.revision!=revision {return Err(CHANGED);}
-        if !tray::confirm(&window,"LapraShift · 清空质量历史和启动记录",
-            "清空所有时段、所有入口的本地质量历史和本次运行的启动记录？\n\n保留流量与资源历史、诊断中心内存记录及已导出的文件。此操作无法撤销。"){
+        if !tray::confirm(&window,"LapraShift · 清空质量历史和应用操作记录",
+            "清空所有时段、所有入口的本地质量历史和本次运行的启动与结束记录？\n\n保留流量与资源历史、诊断中心内存记录及已导出的文件。此操作无法撤销。"){
             return Err("journal_cancelled");
         }
         visible(&window)?;

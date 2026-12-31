@@ -228,7 +228,7 @@ fn interrupted_writes_recover_both_histories_and_clear_independently() {
         missing.failure = Some(Failure::Missing);
         j.record(&missing).unwrap();
         j.record(&point(MIDNIGHT + 30_000)).unwrap();
-        j.launch(None, None, false, false, "submitted", None);
+        j.launch(None, None, Action::Start, false, "submitted", None);
         recovery::record(&root.join(TRAFFIC), MIDNIGHT);
 
         // Flush dirty pages, then skip destructors. Reopening must recover
@@ -295,7 +295,7 @@ fn reading_does_not_create_a_database_and_only_archived_probes_survive_reopen() 
     j.launch(
         Some("sensitive".to_owned()),
         None,
-        false,
+        Action::Start,
         false,
         "submitted",
         None,
@@ -371,7 +371,14 @@ fn report_is_an_exact_bounded_snapshot_and_clear_invalidates_pending_work() {
     let fixed = write_report(&dir.0, "first", AT, 1).unwrap();
     assert_eq!(write_report(&dir.0, "second", AT, 1), Err(EXPORT));
     assert_eq!(std::fs::read_to_string(fixed).unwrap(), "first");
-    j.launch(None, None, false, false, "skipped", Some("already_running"));
+    j.launch(
+        None,
+        None,
+        Action::Start,
+        false,
+        "skipped",
+        Some("already_running"),
+    );
     assert_eq!(j.lock().unwrap().clear(0), Err(CHANGED));
     j.lock().unwrap().clear(1).unwrap();
     assert_eq!(j.export(token), Err(CHANGED));
@@ -413,7 +420,7 @@ fn quality_distinguishes_tcp_and_https_success_failures_and_missing_in_redacted_
         AT,
         Some("PRIVATE_APP".into()),
         Some(39875),
-        true,
+        Action::Stop,
         false,
         "unconfirmed",
         Some("private"),
@@ -456,6 +463,61 @@ fn quality_distinguishes_tcp_and_https_success_failures_and_missing_in_redacted_
         assert!(v.report.contains(string));
     }
     assert_eq!(v.events[0].at, AT + 23);
+}
+
+#[test]
+fn exit_events_do_not_claim_a_launch_or_expose_a_port() {
+    let j = Journal::new(None);
+    for (action, status, error, label, warn) in [
+        (Action::Stop, "closed", None, "已退出", false),
+        (Action::Kill, "closed", None, "已强制结束", false),
+        (
+            Action::Stop,
+            "skipped",
+            Some("not_running"),
+            "跳过正常退出",
+            false,
+        ),
+        (
+            Action::Stop,
+            "unconfirmed",
+            Some("exit_timeout"),
+            "未确认退出",
+            true,
+        ),
+        (
+            Action::Kill,
+            "unconfirmed",
+            Some("kill_failed"),
+            "强制结束后未确认退出",
+            true,
+        ),
+    ] {
+        j.launch(
+            Some("private".into()),
+            Some(39875),
+            action,
+            false,
+            status,
+            error,
+        );
+        let s = j.lock().unwrap();
+        let event = s.launches.back().unwrap();
+        assert!(event.source == Source::Stop);
+        assert_eq!(event.label, label);
+        assert_eq!(event.port, None);
+        assert_eq!(event.level == Level::Warning, warn);
+        assert!(!event.detail.contains("入口"));
+    }
+    assert!(j.recent().is_empty());
+    let mut view = View::new(now());
+    view.events
+        .extend(j.lock().unwrap().launches.iter().cloned());
+    view.build(24, vec![], Ok(Flows::default()));
+    assert!(view.report.contains("有结束操作未完成"));
+    for text in ["private", "39875", "重开", "重启", "有启动操作未通过检查"] {
+        assert!(!view.report.contains(text));
+    }
 }
 
 #[test]

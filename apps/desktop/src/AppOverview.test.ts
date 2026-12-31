@@ -67,6 +67,41 @@ it('opens an empty overview without polling and points to the picker', async () 
   expect(app.emitted('add')).toHaveLength(1)
 })
 
+it('expires a manual snapshot and only refreshes it on request', async () => {
+  let finish!: (value: typeof snapshot) => void
+  read.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const app = await open()
+  await vi.advanceTimersByTimeAsync(30_000)
+  finish(snapshot)
+  await flushPromises()
+  expect(app.text()).toContain('快照已过期')
+  expect(app.text()).not.toContain('10809')
+  expect(read).toHaveBeenCalledTimes(1)
+  await app.get('#refresh-all').trigger('click')
+  await flushPromises()
+  expect(app.text()).toContain('10809')
+  expect(app.text()).not.toContain('快照已过期')
+})
+
+it('drops a stalled live reading and takes the next one on the regular cadence', async () => {
+  const app = await open()
+  let finish!: (value: typeof snapshot) => void
+  read.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  await app.get('#live-all').trigger('click')
+  await vi.advanceTimersByTimeAsync(10_000)
+  finish(snapshot)
+  await flushPromises()
+  expect(app.text()).toContain('采样中断')
+  expect(app.text()).not.toContain('10809')
+  await vi.advanceTimersByTimeAsync(4999)
+  expect(read).toHaveBeenCalledTimes(2)
+  await vi.advanceTimersByTimeAsync(1)
+  await flushPromises()
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(app.text()).toContain('10809')
+  expect(app.text()).not.toContain('采样中断')
+})
+
 const work = { id: 2, name: 'Work', keys: ['a'] }
 const chat = { id: 7, name: '聊天', keys: ['b'] }
 
@@ -94,7 +129,7 @@ it('reviews the new image, route, groups and shared host entry before relinking 
   const panel = app.get('.relink-panel').text()
   expect(panel).toContain('推荐自动检测商店版')
   expect(panel).toContain('2 分钟')
-  for (const detail of [entry.path, verified.path, '工作 10808', '保留组合 · Work', '保留 Skydive 入口', '不会启动或重启']) {
+  for (const detail of [entry.path, verified.path, '工作 10808', '保留组合 · Work', '保留 Skydive 入口', '只核对当前安装']) {
     expect(panel).toContain(detail)
   }
   expect(panel).not.toContain('聊天')
@@ -306,7 +341,7 @@ it('shares a serial sample loop, discards late responses and stays paused on res
   await app.setProps({ visible: true })
   await vi.advanceTimersByTimeAsync(20000)
   expect(app.text()).not.toContain('55555')
-  expect(read).toHaveBeenCalledTimes(2)
+  expect(read).toHaveBeenCalledTimes(3)
   await app.get('#live-all').trigger('click')
   await flushPromises()
   read.mockResolvedValueOnce([{ key: 'a', sample: { ...sample, at: 7000, cpuTicks: '20000000' } }])
@@ -314,7 +349,7 @@ it('shares a serial sample loop, discards late responses and stays paused on res
   expect(app.text()).toContain('10.0%')
   await app.get('#live-all').trigger('click')
   await vi.advanceTimersByTimeAsync(20000)
-  expect(read).toHaveBeenCalledTimes(4)
+  expect(read).toHaveBeenCalledTimes(5)
 })
 
 it('submits only a native plan, once, after listing ready and skipped entries', async () => {
@@ -395,7 +430,7 @@ it.each([null, 10808])('identifies Skydive in the group preview and receipt for 
 })
 
 it.each([
-  ['restart', 'restart_unsupported', '仅支持正常重启'],
+  ['stop', 'stop_unsupported', '仅可结束已核实'],
   ['start', 'codex_busy', '不会唤起'],
   ['start', 'codex_pending', '等待转交'],
 ])('never offers to submit a shared host skipped for %s with %s', async (action, error, message) => {
@@ -410,14 +445,15 @@ it.each([
   expect(submit).not.toHaveBeenCalled()
 })
 
-it('shows restart risks and expires a confirmation without closing anything', async () => {
+it('shows stop risks without proxy details and expires without closing anything', async () => {
   const app = await open()
   await app.get('#all-apps').setValue(true)
-  await app.get('#restart-selected').trigger('click')
+  await app.get('#stop-selected').trigger('click')
   await flushPromises()
   expect(app.text()).toContain('通话')
   expect(app.text()).toContain('123、124')
-  expect(app.text()).toContain('NODE_USE_ENV_PROXY')
+  expect(app.text()).not.toContain('NODE_USE_ENV_PROXY')
+  expect(app.get('.report').text()).not.toContain('沿用原设置')
   await vi.advanceTimersByTimeAsync(120000)
   expect(cancel).toHaveBeenCalledExactlyOnceWith({ plan: 91 })
   expect(app.find('#confirm-batch').exists()).toBe(false)
@@ -429,7 +465,7 @@ it('discards even a late preflight if the window was hidden and restored', async
   prepare.mockImplementationOnce(() => new Promise(done => { resolve = done }))
   const app = await open()
   await app.get('#all-apps').setValue(true)
-  await app.get('#restart-selected').trigger('click')
+  await app.get('#stop-selected').trigger('click')
   await app.setProps({ visible: false })
   await app.setProps({ visible: true })
   resolve(preview)
@@ -450,19 +486,35 @@ it('omits confirmation if every app was skipped', async () => {
   expect(cancel).toHaveBeenCalledExactlyOnceWith({ plan: 11 })
 })
 
+it('reports a successful normal exit without preparing another launch or escalating', async () => {
+  const app = await open()
+  submit.mockResolvedValueOnce([{ ...ready, status: 'closed', port: null }])
+  await app.get('#all-apps').setValue(true)
+  await app.get('#stop-selected').trigger('click')
+  await flushPromises()
+  await app.get('#confirm-batch').trigger('click')
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(120000)
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({ keys: ['a', 'b'], action: 'stop' })
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ plan: 91 })
+  expect(app.get('.outcome strong').text()).toBe('已退出')
+  expect(app.get('.report').text()).not.toContain('代理')
+  expect(read).toHaveBeenCalledTimes(2)
+})
+
 it.each([
-  ['restart_cancelled', '已取消正常重启'], [new Error('IPC'), '启动结果不明'],
-])('does not retry an interrupted or cancelled restart', async (error, text) => {
+  ['stop_cancelled', '已取消结束'], [new Error('IPC'), '结束结果不明'],
+])('does not retry an interrupted or cancelled stop', async (error, text) => {
   submit.mockRejectedValueOnce(error)
   const app = await open()
   await app.get('#all-apps').setValue(true)
-  await app.get('#restart-selected').trigger('click')
+  await app.get('#stop-selected').trigger('click')
   await flushPromises()
   await app.get('#confirm-batch').trigger('click')
   await flushPromises()
   await vi.advanceTimersByTimeAsync(120000)
   expect(app.text()).toContain(text)
-  expect(!!app.emitted('applied')).toBe(error !== 'restart_cancelled')
+  expect(!!app.emitted('applied')).toBe(error !== 'stop_cancelled')
   expect(submit).toHaveBeenCalledTimes(1)
   expect(app.find('#confirm-batch').exists()).toBe(false)
 })

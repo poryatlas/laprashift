@@ -4,6 +4,8 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import EndpointManager from './EndpointManager.vue'
 import NextLaunch from './NextLaunch.vue'
+import { ref } from 'vue'
+import { createLaunchState, launchStateKey } from './launchState'
 import type { Preferences } from './preferences'
 import type { Target } from './session'
 
@@ -120,43 +122,51 @@ it('keeps probe results local to the checked endpoint and drops late results for
   expect(change).not.toHaveBeenCalled()
 })
 
-it('emits a reference only when a named route is selected, and respects explicit unbinding', async () => {
-  const app = mount(NextLaunch, { props: { target, busy: false, endpoints: [endpoint], saved: entries[0] } })
-  expect(app.get('#preferences').text()).toContain('Work 10808')
-  await app.get('#preferences').trigger('click')
-  expect(app.find('#next-port').exists()).toBe(false)
-  await app.get('form').trigger('submit')
-  await app.get('select').setValue('true')
-  expect(app.get<HTMLInputElement>('#next-port').element.value).toBe('10808')
-  expect(app.find('[role="alert"]').exists()).toBe(false)
-  await app.get('form').trigger('submit')
-  await app.get('select').setValue('false')
-  await app.get('form').trigger('submit')
+function selector(value: Preferences, selected = target) {
+  const prefs = ref<Preferences>(value)
+  const state = createLaunchState(prefs, change, ref(false), ref(true), ref(false), () => {})
+  const app = mount(NextLaunch, {
+    props: { target: selected, disabled: false, entry: value.entries[0] },
+    global: { provide: { [launchStateKey as symbol]: state } },
+  })
+  return { app, prefs, state }
+}
+
+it('only writes a reference for an explicit named choice, even when the number matches', async () => {
+  const { app } = selector(settings)
+  expect(app.get<HTMLSelectElement>('select').element.value).toBe('7')
+  expect(app.find('#port').exists()).toBe(false)
+  await app.get('select').setValue('manual')
+  expect(app.get<HTMLInputElement>('#port').element.value).toBe('10808')
+  expect(change).not.toHaveBeenCalled()
+  await app.get('.commit').trigger('click')
+  await flushPromises()
+  await app.get('select').setValue('inherit')
+  await flushPromises()
   await app.get('select').setValue('7')
-  await app.get('form').trigger('submit')
-  expect(app.emitted('save')).toEqual([[10808, 7], [10808], [null], [10808, 7]])
+  await flushPromises()
+  expect(change.mock.calls).toEqual([
+    ['save_route', { key: 'a', port: 10808 }],
+    ['save_route', { key: 'a', port: null }],
+    ['save_route', { key: 'a', port: 10808, endpointId: 7 }],
+  ])
 })
 
-it('keeps drafts manual and invalidates a deleted selection even if its ID is later reused', async () => {
-  const app = mount(NextLaunch, { props: {
-    target, busy: false, endpoints: [endpoint], saved: entries[0], draft: 10809,
-  } })
-  await app.get('#preferences').trigger('click')
-  expect(app.get<HTMLInputElement>('#next-port').element.value).toBe('10809')
+it('invalidates a deleted temporary choice even when its ID is later reused', async () => {
+  const { app, prefs, state } = selector({ ...settings, entries: [entries[2]] }, { ...target, binding: 'c' })
+  await app.get('.once').setValue(true)
   await app.get('select').setValue('7')
-  await app.setProps({ endpoints: [] })
-  await app.setProps({ endpoints: [{ ...endpoint, name: 'New' }] })
-  expect(app.get<HTMLButtonElement>('#save-next').element.disabled).toBe(true)
-  await app.get('form').trigger('submit')
-  expect(app.emitted('save')).toBeUndefined()
+  prefs.value = { ...prefs.value, endpoints: [] }
+  prefs.value = { ...prefs.value, endpoints: [{ ...endpoint, name: 'New' }] }
+  await flushPromises()
+  expect(app.get('[role="alert"]').text()).toContain('入口已移除')
+  expect(state.route('c', entries[2])).toBeUndefined()
+  expect(change).not.toHaveBeenCalled()
 })
 
 it('never offers a named HTTP route to an unsupported target', async () => {
-  const app = mount(NextLaunch, { props: {
-    target: { ...target, supportsProxy: false }, busy: false, endpoints: [endpoint],
-  } })
-  await app.get('#preferences').trigger('click')
+  const { app } = selector({ ...settings, entries: [] }, { ...target, supportsProxy: false })
   expect(app.find('select').exists()).toBe(false)
-  await app.get('form').trigger('submit')
-  expect(app.emitted('save')).toEqual([[null]])
+  await app.get('.commit').trigger('click')
+  expect(change).toHaveBeenCalledExactlyOnceWith('save_preference', { id: target.id, port: null })
 })

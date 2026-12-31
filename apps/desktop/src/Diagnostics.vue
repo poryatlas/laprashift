@@ -48,6 +48,12 @@ const connection = computed(() => {
   if (!snapshot.value || possibleHandoff.value) return '无法确认连接归属'
   if (!snapshot.value.processes.length) return '未发现运行中的实例'
   if (!snapshot.value.tcp) return '未能读取 TCP 连接，无法判断'
+  const port = props.attempt?.port
+  if (port && original.value.request === 'submitted') {
+    if (ports.value.includes(port)) return '已观察到目标端口连接 · ' + port
+    return '未观察到目标端口 ' + port + ' 的连接，可能遗漏短连接'
+      + (ports.value.length ? '。其他本机端口 · ' + ports.value.join('、') : '')
+  }
   return ports.value.length
     ? '已观察到本机 TCP 连接 · ' + ports.value.join('、')
     : '未观察到本机 TCP 连接，可能遗漏短连接'
@@ -82,6 +88,10 @@ const canEdit = computed(() => {
         <Info aria-hidden="true" :size="17" />本机端口可能用于其他服务。代理协议和本次业务均未验证。
       </p>
       <dl>
+        <template v-if="attempt">
+          <dt>本次入口</dt>
+          <dd>{{ attempt.routeLabel }}</dd>
+        </template>
         <dt>启动请求</dt>
         <dd>
           {{ requests[original.request] }} <time v-if="attempt">{{ time(original.at) }}</time>
@@ -133,7 +143,7 @@ const canEdit = computed(() => {
     </div>
     <div class="actions">
       <button v-if="canEdit" id="edit" :disabled="busy || status === 'checking'" @click="$emit('edit')">
-        {{ attempt ? '调整启动计划' : '准备启动' }}
+          {{ attempt ? '调整本次入口' : '准备启动' }}
       </button>
       <button v-if="attempt?.port" id="recheck" :disabled="busy || status === 'checking'"
         @click="check(attempt.port)">

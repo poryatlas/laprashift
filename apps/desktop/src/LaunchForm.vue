@@ -3,10 +3,12 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { Activity, CircleCheck, CircleAlert, Monitor, Network, Play, Terminal } from '@lucide/vue'
 import T3Environment from './T3Environment.vue'
-import { codexEvidence, codexLaunch, explain, selectionExpired, time, usePortCheck, type Plan, type SelectionError, type Target } from './session'
+import { parsePort } from './preferences'
+import { codexEvidence, codexLaunch, explain, selectionExpired, time, usePortCheck, type Plan, type Route, type SelectionError, type Target } from './session'
 
 const props = defineProps<{
   target: Target | null, busy: boolean, submitting: boolean, initialPort: number | null
+  tool: boolean, route?: Route, pending: boolean, defer: boolean
 }>()
 const emit = defineEmits<{
   launch: [plan: Plan, port: number | null]
@@ -15,14 +17,13 @@ const emit = defineEmits<{
   reselect: [error: SelectionError]
 }>()
 const desktop = isTauri()
-const mode = ref<'inherit' | 'http'>(props.initialPort ? 'http' : 'inherit')
+// Only the standalone argument tool and the built-in verifier have local
+// inputs. The launch target always uses the same route as its list row.
+const toolMode = ref<'inherit' | 'http'>(props.initialPort ? 'http' : 'inherit')
 const input = ref(String(props.initialPort ?? 10808))
-const port = computed(() => {
-  if (mode.value !== 'http' || !/^[0-9]{1,5}$/.test(input.value)) return null
-  const value = Number(input.value)
-  return value > 0 && value <= 65535 ? value : null
-})
-defineExpose({ port })
+const port = computed(() => props.tool
+  ? toolMode.value === 'inherit' ? null : parsePort(input.value) ?? undefined
+  : props.route?.port)
 const { status, at, reset, check } = usePortCheck()
 const messages = {
   idle: '支持 HTTP 端口及 Mihomo 的 mixed 端口。',
@@ -35,6 +36,7 @@ const plan = ref<Plan | null>(null)
 const endpoint = computed(() => plan.value?.codexEndpoint ?? plan.value?.t3Endpoint)
 const preview = ref('不添加代理参数')
 const failure = ref('')
+const deferred = ref(props.defer)
 let revision = 0
 let preparing = false
 let disposed = false
@@ -42,20 +44,21 @@ let disposed = false
 // The parent keys this form by the native selection. Only a user choice
 // starts a preview. The initial standalone tool has no IPC side effects.
 onBeforeUnmount(() => { disposed = true })
-watch([mode, input], () => {
+watch(port, () => {
   revision++
   reset()
   void generatePreview()
 }, { flush: 'sync' })
-if (props.target) void generatePreview()
+if (props.target && !deferred.value) void generatePreview()
 
 async function generatePreview() {
+  deferred.value = false
   const current = revision
   const target = props.target
   plan.value = null
   preview.value = ''
   failure.value = ''
-  if (mode.value === 'http' && !port.value) return
+  if (port.value === undefined) return
   if (!desktop) {
     preview.value = '请在桌面窗口中生成启动参数。'
     return
@@ -87,8 +90,16 @@ async function generatePreview() {
   }
 }
 
-function submit() {
-  if (!plan.value || props.busy || status.value === 'checking') return
+async function submit() {
+  // A confirmed exit never prepares a launch. The first explicit start
+  // can prepare on demand, provided the choice did not change meanwhile.
+  if (deferred.value && !props.busy && !props.pending && port.value !== undefined) {
+    const current = revision
+    const endpoint = props.route?.endpoint
+    await generatePreview()
+    if (disposed || current !== revision || endpoint !== props.route?.endpoint) return
+  }
+  if (!plan.value || props.busy || props.pending || port.value === undefined || status.value === 'checking') return
   // The parent locks submission synchronously. Keep the complete preview
   // visible while the native side checks the port and application.
   emit('launch', plan.value, port.value)
@@ -96,32 +107,30 @@ function submit() {
 </script>
 
 <template>
-  <fieldset v-if="!target || target.supportsProxy" :disabled="busy">
+  <fieldset v-if="tool" :disabled="busy">
     <legend>{{ target ? '本次启动' : '独立工具 · 仅预览参数和检测端口' }}</legend>
-    <label class="choice" :class="{ selected: mode === 'inherit' }">
+    <label class="choice" :class="{ selected: toolMode === 'inherit' }">
       <Monitor aria-hidden="true" />
       <span>沿用原设置<small>保留现有代理配置</small></span>
-      <input v-model="mode" type="radio" name="route" value="inherit" />
+      <input v-model="toolMode" type="radio" name="route" value="inherit" />
     </label>
-    <label class="choice" :class="{ selected: mode === 'http' }">
+    <label class="choice" :class="{ selected: toolMode === 'http' }">
       <Network aria-hidden="true" />
       <span>指定本机代理
-        <small v-if="target?.t3Proxy || target?.codexProxy || target?.discordProxy">启动参数和进程环境</small>
-        <small v-else>HTTP 或 mixed 端口</small>
+        <small>HTTP 或 mixed 端口</small>
       </span>
-      <input v-model="mode" type="radio" name="route" value="http" />
+      <input v-model="toolMode" type="radio" name="route" value="http" />
     </label>
   </fieldset>
-  <h2 v-else><Monitor aria-hidden="true" :size="17" />沿用原设置</h2>
-
-  <section v-if="mode === 'http'" class="proxy">
-    <label for="port">本机端口</label>
+  <section v-if="tool ? toolMode === 'http' : port" class="proxy">
+    <label v-if="tool" for="port">本机端口</label>
     <div class="controls">
-      <div class="address">
+      <div v-if="tool" class="address">
         <span>http://127.0.0.1 :</span>
         <input id="port" v-model="input" inputmode="numeric" autocomplete="off" :disabled="busy"
           spellcheck="false" :aria-invalid="!port" aria-describedby="result" />
       </div>
+      <code v-else>http://127.0.0.1:{{ port }}</code>
       <button type="button" :disabled="busy || !desktop || !port || status === 'checking'"
         @click="port && check(port)">
         <Activity aria-hidden="true" :size="17" />
@@ -139,33 +148,43 @@ function submit() {
     </p>
   </section>
 
-  <footer class="preview">
+  <details v-if="!tool" :open="!!failure" class="launch-details" @toggle="deferred && generatePreview()">
+    <summary>启动参数与进程环境</summary>
+    <footer class="preview">
+      <div role="status">
+        <span v-if="failure" class="error">{{ failure }}</span>
+        <template v-else-if="plan?.allProxy || endpoint">
+          <p>Chromium 参数 <code>{{ preview }}</code></p>
+          <T3Environment v-if="endpoint" :endpoint="endpoint" :codex="!!plan?.codexEndpoint" />
+          <p v-else>仅本次 Discord 进程树 <code>ALL_PROXY={{ plan?.allProxy }}</code></p>
+        </template>
+        <code v-else>{{ preview || (port !== undefined ? '正在生成…' : '等待有效入口') }}</code>
+        <p v-if="target?.codexProxy && plan">{{ target.skydive ? '通过 chatgpt-desktop.exe 冷启动 Skydive，宿主运行中自动跳过。' : codexLaunch }}{{ codexEvidence }}</p>
+      </div>
+      <button v-if="failure" type="button" :disabled="busy" @click="generatePreview">重新生成</button>
+    </footer>
+  </details>
+  <footer v-else class="preview">
     <h2>
       <Terminal aria-hidden="true" :size="17" />
-      {{ plan?.allProxy || endpoint || target?.codexProxy ? '本次启动预览' : target ? '启动参数预览' : 'Chromium 启动参数预览' }}
+      {{ target ? '启动参数预览' : 'Chromium 启动参数预览' }}
     </h2>
     <div role="status">
       <span v-if="failure" class="error">{{ failure }}</span>
-      <template v-else-if="plan?.allProxy || endpoint">
-        <p>Chromium 参数 <code>{{ preview }}</code></p>
-        <T3Environment v-if="endpoint" :endpoint="endpoint" :codex="!!plan?.codexEndpoint" />
-        <p v-else>仅本次 Discord 进程树 <code>ALL_PROXY={{ plan?.allProxy }}</code></p>
-      </template>
-      <code v-else>{{ preview || (port || mode === 'inherit' ? '正在生成…' : '等待有效端口') }}</code>
-      <p v-if="target?.codexProxy && plan">{{ target.skydive ? '通过 chatgpt-desktop.exe 冷启动 Skydive，宿主运行中自动跳过。' : codexLaunch }}{{ codexEvidence }}</p>
+      <code v-else>{{ preview || (port !== undefined ? '正在生成…' : '等待有效端口') }}</code>
     </div>
     <button v-if="failure" type="button" :disabled="busy" @click="generatePreview">重新生成</button>
   </footer>
 
   <div v-if="target" class="actions">
-    <p v-if="target.t3Proxy || target.discordProxy || mode === 'http'">
+    <p v-if="target.t3Proxy || target.discordProxy || port">
       <template v-if="target.t3Proxy">点击后将正常打开 T3 Code。</template>
       <template v-if="target.discordProxy">点击后将正常打开 Discord。</template>
-      <template v-if="mode === 'http'">启动前会检测端口。无法连接时不会启动。</template>
+      <template v-if="port">启动前会检测端口。无法连接时不会启动。</template>
     </p>
     <button id="launch" class="primary" type="button"
-      :disabled="busy || !plan || status === 'checking'" @click="submit">
-      <Play aria-hidden="true" :size="16" />{{ submitting ? '正在提交…' : '仅本次启动' }}
+      :disabled="busy || pending || port === undefined || (!plan && !deferred) || status === 'checking'" @click="submit">
+      <Play aria-hidden="true" :size="16" />{{ submitting ? '正在提交…' : tool ? '仅本次启动' : '启动' }}
     </button>
   </div>
 </template>

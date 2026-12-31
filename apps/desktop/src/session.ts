@@ -37,9 +37,33 @@ export interface Report {
   } | null
 }
 
-export interface Attempt extends Omit<Plan, 'plan'> {
+export interface Route { port: number | null, endpoint: number | null }
+
+export interface Attempt extends Omit<Plan, 'plan'>, Route {
   report: Report
-  port: number | null
+  routeLabel: string
+}
+
+export function submitAttempt({ plan, ...preview }: Plan, route: Route, routeLabel: string): Promise<Attempt> {
+  return invoke<Report>('submit_launch', { plan })
+    .catch(error => failedReport(error, true))
+    .then(report => ({ report, ...preview, ...route, routeLabel }))
+}
+
+export function launchResult(attempt: Attempt) {
+  const { report, port } = attempt
+  const snapshot = report.snapshot
+  const messages: string[] = []
+  if (report.request === 'submitted') {
+    messages.push('请求已提交')
+    if (snapshot?.processes.length && report.error !== 'codex_early_exit') {
+      messages.push('已启动')
+      if (port && snapshot.tcp) messages.push(snapshot.processes.some(p => p.ports.includes(port))
+        ? '已观察到目标端口连接' : '未观察到目标端口连接')
+    }
+  }
+  if (report.error) messages.push(explain(report.error))
+  return messages.join(' · ') || '请重新检查应用状态。'
 }
 
 export const discordEdition = 'Windows 版 Discord Stable'
@@ -63,9 +87,8 @@ export function savedPath(path: string) {
 }
 
 export function exitHint(target: Target) {
-  if (target.codexProxy) return '可保存下次启动方式。请先保存工作，正常退出共享宿主后重新选择。不会自动重启。'
-  if (target.t3Proxy) return '如需配置，请先保存工作，正常退出 T3 Code，再手动复查。不会自动结束或重启应用。'
-  if (target.discordProxy) return '如需配置，请从系统托盘正常退出 Discord，再手动复查。不会自动重启。'
+  if (target.codexProxy) return '请在应用内退出共享宿主后重新选择。更改入口不影响当前实例。'
+  if (target.t3Proxy || target.discordProxy) return '更改入口不影响当前实例。结束前请保存工作，退出后可手动启动。'
   return ''
 }
 
@@ -91,10 +114,12 @@ const errors: Record<string, string> = {
   endpoint_full: '最多可保存 32 个本机入口。',
   endpoint_changed: '入口或引用它的应用已变化，请重新核对。',
   endpoint_in_use: '请先为引用此入口的应用选择其他启动方式，或移除对应偏好。',
-  restart_unsupported: '仅支持正常重启通过身份核验的 Discord Stable 和 T3 Code (Beta)。',
-  restart_cancelled: '已取消正常重启，未向任何应用发送退出请求。',
-  exit_failed: '未能确认应用正常退出。请检查应用提示和托盘状态，已停止重开。',
-  exit_timeout: '仍有进程未退出，已停止重开。请检查后台服务和托盘状态。',
+  stop_unsupported: '仅可结束已核实的 Discord Stable 和 T3 Code (Beta) 桌面实例。其他应用请自行退出。',
+  stop_cancelled: '已取消结束，未向任何应用发送退出请求。',
+  stop_unknown: '结束结果不明，请重新检查进程状态。',
+  kill_failed: '未能强制结束已确认的实例。请重新检查进程状态。',
+  exit_failed: '未能确认应用正常退出。请检查应用提示和托盘状态。',
+  exit_timeout: '仍有进程未退出。请检查应用提示和托盘状态。',
   duplicate_image: '同一应用文件已包含在本批次中。',
   invalid_selection: '请勾选要操作的应用，每个应用只能选择一次。',
   tray_unavailable: '托盘暂不可用，窗口将保持打开。请重新打开启动台后重试。',

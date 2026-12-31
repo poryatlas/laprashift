@@ -1,5 +1,5 @@
-//! A confirmation is bound to saved entries and, for restart, the exact
-//! process groups seen in preflight. The WebView can submit only its number.
+//! Bind exit to the exact desktop group seen in preflight. The WebView may
+//! choose a method for a single group but cannot supply any process identity.
 use super::{run, validate_environment, Report, Result, Session, State, Target};
 use crate::{
     probe, restart,
@@ -14,6 +14,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewWindow};
+
+const PLAN_LIFETIME: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(crate) struct Gate(AtomicBool);
@@ -172,11 +174,14 @@ pub(crate) async fn sample_saved(
     .map_err(|_| "check_failed")?
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Action {
     Start,
-    Restart,
+    Stop,
+    // Only an explicit choice on a prepared single-target stop can set this.
+    #[serde(skip)]
+    Kill,
 }
 
 #[derive(Clone, Serialize)]
@@ -194,9 +199,14 @@ pub(crate) struct Row {
 
 struct Item {
     physical: Option<String>,
-    entry: Saved,
+    source: Source,
     group: Option<restart::Group>,
     row: Row,
+}
+
+enum Source {
+    Saved(Saved),
+    Selected(u32),
 }
 
 pub(crate) struct Pending {
@@ -224,12 +234,21 @@ fn check_route(target: &Target, port: Option<u16>) -> Result<Route> {
 }
 
 impl Item {
-    fn new(entry: Saved) -> Self {
+    fn saved(entry: &Saved, action: Action) -> Self {
+        let mut item = Self::new(entry.key.clone(), Source::Saved(entry.clone()));
+        item.row.skydive = entry.skydive;
+        if action == Action::Start {
+            item.row.port = entry.port;
+        }
+        item
+    }
+
+    fn new(key: String, source: Source) -> Self {
         let row = Row {
             path: None,
-            key: entry.key.clone(),
-            skydive: entry.skydive,
-            port: entry.port,
+            key,
+            skydive: false,
+            port: None,
             pids: Vec::new(),
             adapter: "inherit",
             status: "skipped",
@@ -237,14 +256,18 @@ impl Item {
         };
         Self {
             physical: None,
-            entry,
+            source,
             row,
             group: None,
         }
     }
 
-    fn prepare(&mut self, action: Action, images: &mut HashSet<(u32, (u32, u32))>) -> Result<()> {
-        let target = self.entry.resolve()?;
+    fn prepare(
+        &mut self,
+        target: &Target,
+        action: Action,
+        images: &mut HashSet<(u32, (u32, u32))>,
+    ) -> Result<()> {
         self.physical = target.binding();
         self.row.path = Some(
             target
@@ -257,89 +280,127 @@ impl Item {
         if !images.insert(target.image_id()?) {
             return Err("duplicate_image");
         }
-        if target.capability == Capability::CodexDesktop {
-            self.row.adapter = "codex";
-        } else if self.entry.port.is_some() {
-            self.row.adapter = match target.capability {
-                Capability::DiscordStable => "discord",
-                Capability::T3Code => "t3",
-                _ => return Err("unsupported_proxy"),
-            };
-        }
-        match action {
-            Action::Start if target.launch_blocked_by_instance()? => return Err("already_running"),
-            Action::Start => {}
-            Action::Restart => {
-                let group = restart::capture(&target)?;
-                self.row.pids = group.pids();
-                self.group = Some(group);
+        self.row.adapter = match target.capability {
+            Capability::CodexDesktop => "codex",
+            Capability::DiscordStable if self.row.port.is_some() => "discord",
+            Capability::T3Code if self.row.port.is_some() => "t3",
+            _ => "inherit",
+        };
+        if action == Action::Start {
+            if target.launch_blocked_by_instance()? {
+                return Err("already_running");
             }
+            check_route(target, self.row.port)?;
+        } else {
+            let group = restart::capture(target)?;
+            self.row.pids = group.pids();
+            self.group = Some(group);
         }
-        check_route(&target, self.entry.port)?;
         self.row.status = "ready";
         Ok(())
     }
 
-    fn execute(&mut self, current: &[Saved], action: Action) -> Result<()> {
-        if !current.contains(&self.entry) {
-            return Err("saved_changed");
-        }
-        self.entry.unambiguous(current)?;
-        let target = self.entry.resolve()?;
+    fn execute(
+        &mut self,
+        current: &[Saved],
+        selected: Option<&(u32, Target)>,
+        action: Action,
+    ) -> Result<()> {
+        let resolved;
+        let target = match &self.source {
+            Source::Saved(entry) => {
+                if !current.contains(entry) {
+                    return Err("saved_changed");
+                }
+                entry.unambiguous(current)?;
+                resolved = resolve(entry, action)?;
+                &resolved
+            }
+            Source::Selected(id) => match selected {
+                Some((number, target)) if number == id && action != Action::Start => target,
+                _ => return Err("stale_plan"),
+            },
+        };
         if self.physical.is_none() || self.physical != target.binding() {
             return Err("target_changed");
         }
-        let route = plan_route(target.capability, false, self.entry.port)?;
-        if action == Action::Restart {
-            let group = self.group.as_ref().ok_or("stale_plan")?;
-            check_route(&target, self.entry.port)?;
-            // After this point a normal exit may have happened, even on error.
-            let mut requested = false;
-            if let Err(error) = restart::close(&target, group, &mut requested) {
-                if requested {
-                    self.row.status = "unconfirmed";
-                }
-                return Err(error);
+        let method = match action {
+            Action::Start => {
+                let route = plan_route(target.capability, false, self.row.port)?;
+                let report = Report::submit(target, route, self.row.skydive);
+                self.row.status = report.request;
+                self.row.error = report.error;
+                return Ok(());
             }
-            self.row.status = "closed";
+            Action::Stop => restart::Method::Normal,
+            Action::Kill => restart::Method::Kill,
+        };
+        let group = self.group.as_ref().ok_or("stale_plan")?;
+        let mut requested = false;
+        if let Err(error) = restart::close(target, group, method, &mut requested) {
+            if requested {
+                self.row.status = "unconfirmed";
+            }
+            return Err(error);
         }
-        let report = Report::submit(&target, route, self.entry.skydive);
-        if report.request == "submitted" || action == Action::Start {
-            self.row.status = report.request;
-        }
-        self.row.error = report.error;
+        self.row.status = "closed";
         Ok(())
     }
 }
 
+fn resolve(entry: &Saved, action: Action) -> Result<Target> {
+    if action == Action::Start {
+        return entry.resolve();
+    }
+    // Resolve the verified installation without consulting its route.
+    Saved {
+        port: None,
+        endpoint: None,
+        ..entry.clone()
+    }
+    .resolve()
+}
+
 impl Pending {
+    fn choose_method(&mut self, force: bool) -> Result<()> {
+        if force {
+            if self.action != Action::Stop || self.items.len() != 1 {
+                return Err("invalid_selection");
+            }
+            self.action = Action::Kill;
+        }
+        Ok(())
+    }
+
     fn confirm(&self, window: &WebviewWindow) -> Result<()> {
         if self.action == Action::Start {
             return Ok(());
         }
-        let mut text = String::from(
-            "确认正常退出并重新打开以下应用？\n请先保存工作，结束通话、直播和远端任务。\n",
-        );
+        let (title, warning) = if self.action == Action::Kill {
+            (
+                "LapraShift · 强制结束",
+                "确定立即强制结束以下桌面主进程？未保存的内容可能丢失。",
+            )
+        } else {
+            (
+                "LapraShift · 正常退出",
+                "确定请求以下桌面应用正常退出？请先保存工作。应用拒绝或超时后不会强制结束。",
+            )
+        };
+        let mut text = format!("{warning}\n将影响该实例的全部窗口、通话和直播。不会自动启动。\n");
         for item in self.items.iter().filter(|item| item.row.status == "ready") {
             let group = item.group.as_ref().ok_or("stale_plan")?;
-            let route = item
-                .entry
-                .port
-                .map(|port| format!("HTTP 127.0.0.1:{port}"))
-                .unwrap_or_else(|| "沿用原设置".to_owned());
             text.push_str(&format!(
-                "\n{}\n主进程 {} · 共 {} 个进程 · {}\n",
+                "\n{}\n主进程 {} · 已核对 {} 个进程\n",
                 item.row.path.as_deref().ok_or("stale_plan")?,
                 group.main_pid(),
                 item.row.pids.len(),
-                route
             ));
         }
-        text.push_str("\n未确认退出时不会重开。退出后若启动失败，需手动打开。");
-        if !crate::tray::confirm(window, "LapraShift · 正常重启", &text) {
-            return Err("restart_cancelled");
+        if !crate::tray::confirm(window, title, &text) {
+            return Err("stop_cancelled");
         }
-        if self.created.elapsed() >= Duration::from_secs(120) {
+        if self.created.elapsed() >= PLAN_LIFETIME {
             return Err("stale_plan");
         }
         visible(window)
@@ -347,16 +408,24 @@ impl Pending {
 
     #[cfg(test)]
     fn execute(self, current: &[Saved]) -> Vec<Row> {
-        self.execute_recorded(current, |_| {})
+        self.execute_recorded(current, None, |_| {})
     }
 
-    fn execute_recorded(self, current: &[Saved], mut record: impl FnMut(&Row)) -> Vec<Row> {
+    fn execute_recorded(
+        self,
+        current: &[Saved],
+        selected: Option<&(u32, Target)>,
+        mut record: impl FnMut(&Row),
+    ) -> Vec<Row> {
         self.items
             .into_iter()
             .map(|mut item| {
                 if item.row.status == "ready" {
                     item.row.status = "skipped";
-                    if let Err(err) = item.execute(current, self.action) {
+                    // A preceding application's exit request may have blocked.
+                    if self.created.elapsed() >= PLAN_LIFETIME {
+                        item.row.error = Some("stale_plan");
+                    } else if let Err(err) = item.execute(current, selected, self.action) {
                         item.row.error = Some(err);
                     }
                 }
@@ -375,29 +444,54 @@ impl Session {
         action: Action,
     ) -> Result<Preview> {
         self.batch = None;
+        self.plan = None;
         let selected: HashSet<_> = keys.iter().collect();
-        if keys.is_empty() || keys.len() > 64 || selected.len() != keys.len() {
+        if action == Action::Kill
+            || keys.is_empty()
+            || keys.len() > 64
+            || selected.len() != keys.len()
+        {
             return Err("invalid_selection");
         }
-        let mut items: Vec<_> = entries
+        let chosen: Vec<_> = entries
             .iter()
             .filter(|entry| selected.contains(&entry.key))
-            .cloned()
-            .map(Item::new)
             .collect();
-        if items.len() != keys.len() {
+        if chosen.len() != keys.len() {
             return Err("saved_changed");
         }
         let mut images = HashSet::new();
-        for item in &mut items {
-            if let Err(err) = item
-                .entry
-                .unambiguous(entries)
-                .and_then(|_| item.prepare(action, &mut images))
-            {
-                item.row.error = Some(err);
-            }
+        let items = chosen
+            .into_iter()
+            .map(|entry| {
+                let mut item = Item::saved(entry, action);
+                if let Err(err) = entry
+                    .unambiguous(entries)
+                    .and_then(|_| resolve(entry, action))
+                    .and_then(|target| item.prepare(&target, action, &mut images))
+                {
+                    item.row.error = Some(err);
+                }
+                item
+            })
+            .collect();
+        self.stage_batch(action, items)
+    }
+
+    fn preflight_stop(&mut self, id: u32) -> Result<Preview> {
+        self.target(id)?;
+        self.batch = None;
+        self.plan = None;
+        let target = self.target(id)?;
+        let key = target.preference_key().ok_or("stop_unsupported")?;
+        let mut item = Item::new(key, Source::Selected(id));
+        if let Err(error) = item.prepare(target, Action::Stop, &mut HashSet::new()) {
+            item.row.error = Some(error);
         }
+        self.stage_batch(Action::Stop, vec![item])
+    }
+
+    fn stage_batch(&mut self, action: Action, items: Vec<Item>) -> Result<Preview> {
         self.serial = self.serial.checked_add(1).ok_or("stale_plan")?;
         let plan = self.serial;
         let rows = items.iter().map(|item| item.row.clone()).collect();
@@ -415,11 +509,24 @@ impl Session {
             return Err("stale_plan");
         }
         let pending = self.batch.take().ok_or("stale_plan")?;
-        if pending.created.elapsed() >= Duration::from_secs(120) {
+        if pending.created.elapsed() >= PLAN_LIFETIME {
             return Err("stale_plan");
         }
         Ok(pending)
     }
+}
+
+#[tauri::command]
+pub(crate) async fn prepare_stop(
+    window: WebviewWindow,
+    state: tauri::State<'_, State>,
+    id: u32,
+) -> Result<Preview> {
+    run(state, move |session| {
+        visible(&window)?;
+        session.preflight_stop(id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -452,9 +559,11 @@ pub(crate) async fn submit_batch(
     window: WebviewWindow,
     state: tauri::State<'_, State>,
     plan: u32,
+    force: Option<bool>,
 ) -> Result<Vec<Row>> {
     run(state, move |session| {
-        let pending = session.take_batch(plan)?;
+        let mut pending = session.take_batch(plan)?;
+        pending.choose_method(force.unwrap_or(false))?;
         let app = window.app_handle();
         let gate = app.state::<Gate>();
         let _running = gate.acquire()?;
@@ -464,13 +573,22 @@ pub(crate) async fn submit_batch(
         }
         pending.confirm(&window)?;
         session.plan = None;
-        let restart = pending.action == Action::Restart;
+        let action = pending.action;
         let journal = app.state::<crate::journal::Journal>();
-        let rows = pending.execute_recorded(&settings::entries(app)?, |row| {
+        let entries = if pending
+            .items
+            .iter()
+            .any(|item| matches!(item.source, Source::Saved(_)))
+        {
+            settings::entries(app)?
+        } else {
+            Vec::new()
+        };
+        let rows = pending.execute_recorded(&entries, session.selected.as_ref(), |row| {
             journal.launch(
                 Some(row.key.clone()),
                 row.port,
-                restart,
+                action,
                 row.skydive,
                 row.status,
                 row.error,
@@ -505,20 +623,26 @@ pub(crate) fn quick_start(
     )?;
     let pending = session.take_batch(preview.plan)?;
     let journal = app.state::<crate::journal::Journal>();
-    let rows = pending.execute_recorded(&entries, |r| {
+    let rows = pending.execute_recorded(&entries, None, |r| {
         journal.launch(
             Some(r.key.clone()),
             r.port,
-            false,
+            Action::Start,
             r.skydive,
             r.status,
             r.error,
         )
     });
-    Ok((
+    Ok(tray_counts(&rows))
+}
+
+fn tray_counts(rows: &[Row]) -> (usize, usize) {
+    (
         rows.iter().filter(|r| r.status == "submitted").count(),
-        rows.iter().filter(|r| r.error.is_some()).count(),
-    ))
+        rows.iter()
+            .filter(|r| r.error.is_some_and(|e| e != "already_running"))
+            .count(),
+    )
 }
 
 #[cfg(test)]

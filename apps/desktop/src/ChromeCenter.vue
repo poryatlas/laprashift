@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
-  Activity, AppWindow, ArrowUpRight, CircleAlert, Clock3, FolderPlus, Layers, Link2, Plus, RefreshCw, Search, Unplug,
+  Activity, AppWindow, ArrowUpRight, CircleAlert, Clock3, Copy, FolderOpen, FolderPlus, Layers, Link2, PanelsTopLeft,
+  Plus, RefreshCw, Search, Unplug,
 } from '@lucide/vue'
+import { invoke } from '@tauri-apps/api/core'
+import ChromeEnvironments from './ChromeEnvironments.vue'
 import ChromeMemory from './ChromeMemory.vue'
 import ChromeOrganizer from './ChromeOrganizer.vue'
 import ChromeRecords from './ChromeRecords.vue'
@@ -16,27 +19,72 @@ import {
 import { canProtect, entryKinds, entryResults, recentHistory, recordTime, ruleLimit, ruleMatches } from './chromeOrganizer'
 import { parsePort, type Endpoint } from './preferences'
 
-const props = defineProps<{ visible: boolean, endpoints: Endpoint[] }>()
+const props = defineProps<{ visible: boolean, endpoints: Endpoint[], scheduleActive?: boolean }>()
 const emit = defineEmits<{ busy: [value: boolean], ai: [], schedule: [token: number | null] }>()
-const { status, busy, readError, error, notice, run } = useChrome(() => props.visible, value => emit('busy', value))
-
 const sections = [
+  { key: 'environments', title: '独立环境', icon: PanelsTopLeft },
+  { key: 'memory', title: '资源监控', icon: Activity },
   { key: 'windows', title: '窗口与代理', icon: AppWindow },
   { key: 'tabs', title: '分类与标签', icon: Layers },
   { key: 'schedule', title: '定时整理', icon: Clock3 },
-  { key: 'memory', title: '资源监控', icon: Activity },
   { key: 'connect', title: '连接与权限', icon: Link2 },
 ] as const
-const page = ref<typeof sections[number]['key']>('windows')
-const profiles = computed(() => status.value?.profiles ?? [])
-const showGuide = computed(() => page.value === 'connect' || (page.value !== 'memory' && !profiles.value.length))
-const canStart = computed(() => status.value?.registered && !status.value.damaged)
-const connectionState = computed(() => {
-  if (profiles.value.length) return profiles.value.length + ' 份资料已连接'
-  if (status.value?.damaged) return '连接器损坏'
-  if (!status.value?.registered) return '连接器未注册'
-  return status.value.listening ? '等待扩展连接' : '尚未允许连接'
+const page = ref<typeof sections[number]['key']>('environments')
+const enhanced = computed(() => page.value !== 'environments' && page.value !== 'memory')
+// An existing schedule must remain stoppable. Otherwise basic use needs no profile snapshots.
+const usingExtension = ref(false)
+watch(page, view => {
+  usingExtension.value = enhanced.value || (view === 'memory' && profiles.value.length > 0)
 })
+const { status, busy: extensionBusy, readError, error, notice, run } = useChrome(
+  () => props.visible && (usingExtension.value || !!props.scheduleActive), value => emit('busy', value))
+const environmentBusy = ref(false)
+function setEnvironmentBusy(value: boolean) {
+  environmentBusy.value = value
+  emit('busy', value)
+}
+const busy = computed(() => extensionBusy.value || environmentBusy.value)
+const profiles = computed(() => status.value?.profiles ?? [])
+const showGuide = computed(() => page.value === 'connect' || (enhanced.value && !profiles.value.length))
+const canStart = computed(() => status.value?.registered && !status.value.damaged)
+const installing = ref(false)
+const extensionPath = ref('')
+const pathResult = ref('')
+const pathBusy = ref(false)
+let pathVisit = 0
+watch([showGuide, installing, () => props.visible], () => {
+  pathVisit++
+  extensionPath.value = pathResult.value = ''
+})
+onBeforeUnmount(() => { pathVisit++ })
+async function locateExtension(open: boolean) {
+  if (!props.visible || !installing.value || !showGuide.value || pathBusy.value) return
+  const visit = pathVisit
+  pathBusy.value = true
+  extensionPath.value = pathResult.value = ''
+  try {
+    const path = await invoke<string>('chrome_extension_path', { open })
+    if (visit !== pathVisit) return
+    if (open) pathResult.value = '已打开扩展文件夹。'
+    else {
+      try {
+        await navigator.clipboard.writeText(path)
+        if (visit === pathVisit) pathResult.value = '已复制目录路径。'
+      } catch {
+        if (visit !== pathVisit) return
+        extensionPath.value = path
+        pathResult.value = '无法自动复制，请选中下方目录路径后复制。'
+      }
+    }
+  } catch (failure) {
+    if (visit !== pathVisit) return
+    pathResult.value = failure === 'extension_open_failed'
+      ? '无法打开扩展文件夹，请复制目录路径。'
+      : '未找到与本版本匹配的扩展。请完整解压同一版本的发布包后重试。'
+  } finally {
+    pathBusy.value = false
+  }
+}
 function toggleLink() {
   if (!status.value || (!status.value.listening && !canStart.value)) return
   const enabled = !status.value.listening
@@ -128,6 +176,7 @@ function chooseProfile(item: Profile) {
 }
 watch(status, next => {
   if (next) emit('schedule', next.schedule?.token ?? null)
+  if (next?.profiles.length && !showGuide.value) installing.value = false
   for (const [id, win] of lastWindow) {
     if (!next?.profiles.find(item => item.session === id)?.windows.some(item => item.id === win)) lastWindow.delete(id)
   }
@@ -450,7 +499,9 @@ async function submit(command: ChromeCommand) {
         :aria-pressed="page === item.key" :disabled="busy" @click="page = item.key">
         <component :is="item.icon" :size="15" aria-hidden="true" />{{ item.title }}
       </button>
-      <small v-if="status" class="connection" :class="{ open: profiles.length }">{{ connectionState }}</small>
+      <small v-if="enhanced && status" class="connection" :class="{ open: profiles.length }">
+        {{ profiles.length ? profiles.length + ' 份资料已连接' : '未连接' }}
+      </small>
     </nav>
     <div v-if="schedule && (page !== 'schedule' || !inScope)" class="line schedule-summary">
       <Clock3 :size="16" aria-hidden="true" />
@@ -460,38 +511,50 @@ async function submit(command: ChromeCommand) {
       <button type="button" :disabled="busy" @click="showSchedule">查看计划</button>
       <button type="button" :disabled="busy" @click="changeSchedule({kind: 'stop', token: schedule.token})">停止计划</button>
     </div>
-    <div v-if="status?.damaged" class="line repair" role="alert">
+    <div v-if="enhanced && status?.damaged" class="line repair" role="alert">
       <CircleAlert :size="16" aria-hidden="true" />
       <p class="grow">本目录的连接器已注册，但文件缺失或损坏。{{ status.listening ? '请先停止接收。' : '' }}可移除注册，完整解压发布包后重新注册。</p>
       <button v-if="!showGuide" type="button" :disabled="busy" @click="page = 'connect'">管理连接器</button>
     </div>
-    <p v-if="readError || error" class="error" role="alert">
+    <p v-if="(enhanced && readError) || error" class="error" role="alert">
       <CircleAlert :size="16" aria-hidden="true" />{{ readError || error }}
     </p>
-    <p v-else-if="busy || notice" role="status" class="notice">{{ busy ? '正在处理，请稍候…' : notice }}</p>
+    <p v-else-if="extensionBusy || notice" role="status" class="notice">{{ extensionBusy ? '正在处理，请稍候…' : notice }}</p>
 
-    <ChromeMemory v-if="page === 'memory'" :visible="visible && page === 'memory'"
+    <ChromeEnvironments v-if="page === 'environments'" :visible="visible" :endpoints="endpoints"
+      :disabled="extensionBusy" @busy="setEnvironmentBusy" @connect="page = 'windows'" @memory="page = 'memory'" />
+    <ChromeMemory v-else-if="page === 'memory'" :visible="visible && page === 'memory'"
       :window-count="allWindows.length" :tab-scope="tabScope" :tab-count="allTabs?.length ?? -1"
       :discarded-count="allTabs?.filter(tab => tab.discarded).length ?? -1" @ai="emit('ai')" />
     <p v-else-if="!status && !readError" role="status">{{ visible ? '正在检查本机连接…' : '窗口已收起' }}</p>
     <section v-else-if="status && showGuide" class="card guide">
       <div class="line">
-        <h2 class="grow">{{ profiles.length ? '连接与权限' : '连接 Chrome 个人资料' }}</h2>
+        <h2 class="grow">{{ profiles.length ? '连接与权限' : '连接现有 Chrome 资料' }}</h2>
         <button v-if="profiles.length" type="button" :disabled="busy" @click="page = 'windows'">查看窗口</button>
         <button v-else type="button" :disabled="busy" @click="page = 'memory'">
           <Activity :size="15" aria-hidden="true" />仅查看整体资源
         </button>
       </div>
+      <ul v-if="profiles.length" class="connected" aria-label="已连接资料及授权范围">
+        <li v-for="item in profiles" :key="item.session">
+          <bdi>{{ item.alias }}</bdi> · {{ item.tabsEnabled ? '窗口、代理、标签页与分组' : '仅窗口与代理' }}
+        </li>
+      </ul>
+      <p>只在需要动态切换代理、管理窗口或整理标签时连接。每份资料只需安装一次，同一资料的多个窗口共用扩展。</p>
+      <div class="line guide-choice">
+        <button type="button" :aria-pressed="!installing" @click="installing = false">连接已有扩展</button>
+        <button type="button" :aria-pressed="installing" @click="installing = true">安装扩展</button>
+      </div>
       <p v-if="!profiles.length && !status.damaged" class="next-step">
         <template v-if="!status.registered && status.listening">本机注册已失效。请先停止接收，再重新注册连接器。</template>
-        <template v-else-if="!status.registered">先注册本机连接器，再允许连接。窗口、代理和标签操作需要连接 Chrome 个人资料。</template>
+        <template v-else-if="!status.registered">先注册本机连接器，再允许连接。注册不会安装扩展。</template>
         <template v-else-if="!status.listening">本机连接器已注册。点击「允许连接」后，在 Chrome 扩展中连接个人资料。</template>
-        <template v-else>桌面端已就绪。在 Chrome 中打开 LapraShift 扩展，填写别名，按需勾选「管理标签页与分组」，再点击「连接桌面端」。</template>
+        <template v-else>桌面端已就绪。在目标资料中打开 LapraShift 扩展，填写别名，按需勾选「管理标签页与分组」，再点击「连接桌面端」。</template>
       </p>
       <ol>
         <li class="line">
           <div class="grow">
-            <strong>注册本机连接器</strong>
+            <strong>{{ status.damaged ? '修复本机连接器' : status.registered ? '本机连接器已注册' : '注册本机连接器' }}</strong>
             <p>完整解压发布包后，在当前位置运行桌面端。注册仅对当前 Windows 用户生效。</p>
           </div>
           <button type="button" id="chrome-register" :class="{ primary: !status.registered && !status.listening }"
@@ -510,17 +573,28 @@ async function submit(command: ChromeCommand) {
             {{ status.listening ? '停止接收' : '允许连接' }}
           </button>
         </li>
-        <li class="line">
+        <li v-if="installing" class="line">
           <div class="grow">
             <strong>在 Chrome 中加载扩展</strong>
-            <p>打开 <code>chrome://extensions</code>，开启开发者模式，选择「加载已解压的扩展程序」，指定包内的
+            <p>切换到目标资料，打开 <code>chrome://extensions</code>，开启开发者模式，选择「加载已解压的扩展程序」，指定发布包内的
               <code>chrome-extension</code> 文件夹。</p>
+            <div class="line guide-choice">
+              <button type="button" :disabled="busy || pathBusy" @click="locateExtension(true)">
+                <FolderOpen :size="15" aria-hidden="true" />打开扩展文件夹
+              </button>
+              <button type="button" :disabled="busy || pathBusy" @click="locateExtension(false)">
+                <Copy :size="15" aria-hidden="true" />复制目录路径
+              </button>
+            </div>
+            <p v-if="pathResult" role="status">{{ pathResult }}</p>
+            <input v-if="extensionPath" class="directory" readonly :value="extensionPath" aria-label="扩展目录路径"
+              @focus="($event.target as HTMLInputElement).select()" />
           </div>
         </li>
         <li class="line">
           <div class="grow">
             <strong>逐份连接个人资料</strong>
-            <p>每份资料使用不同的别名。只管理窗口和代理时无需勾选。管理标签页时请在连接前勾选并按提示授权，桌面端才会收到标题和主机名。若面板关闭，请重新打开并核对连接状态。更改选择前请先断开。</p>
+            <p>打开扩展，为每份资料填写不同的别名，点击「连接桌面端」。只管理窗口和代理时无需勾选。管理标签页时请在连接前勾选并授权，桌面端才会收到标题和主机名。拒绝授权后仍可连接窗口。更改选择前请先断开。</p>
           </div>
         </li>
       </ol>
@@ -722,7 +796,7 @@ async function submit(command: ChromeCommand) {
                   @click="viewTabs(win)">{{ hits ? '查看匹配' : '查看标签' }}</button>
               </div>
             </section>
-            <p class="notice">同一份资料的普通窗口共用代理。需要不同入口时，请在 Chrome 中另建个人资料，并单独连接扩展。</p>
+            <p class="notice">同一份资料的普通窗口共用代理。需要不同入口时，可新建独立环境，或单独连接其他资料。</p>
           </template>
 
           <div v-else-if="!profile.tabsEnabled" class="line card">
@@ -871,6 +945,8 @@ input:is([type="radio"], [type="checkbox"]) { width: 16px; height: 16px; flex-sh
   border: 0; border-bottom: 3px solid transparent; border-radius: 0; box-shadow: none;
 }
 .sections button[aria-pressed="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+#chrome-windows { margin-left: 8px; }
+#chrome-windows::before { content: '扩展'; font-size: 11px; background: var(--wash); border-radius: 4px; padding: 1px 4px; }
 .connection { margin-left: auto; padding-block: 4px; }
 .connection::before { content: ''; display: inline-block; margin: 0 7px 2px 0; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .repair { color: var(--accent); border: 1px solid var(--accent); border-radius: 8px; padding: 9px 12px; }
@@ -879,12 +955,15 @@ input:is([type="radio"], [type="checkbox"]) { width: 16px; height: 16px; flex-sh
 .card { border: 1px solid var(--border); background: var(--paper); border-radius: 12px; padding: 14px; }
 .guide h2, aside h2, .identity-line h2, .review h2 { font-size: 16px; }
 .guide ol { list-style: none; counter-reset: step; padding: 0; margin: 10px 0; }
-.guide li { border-top: 1px solid var(--border); padding: 12px 0; column-gap: 12px; }
-.guide li::before {
+.guide .connected { margin-block: 10px; padding: 10px 12px; background: var(--wash); list-style: none; border-radius: 8px; }
+.guide ol li { border-top: 1px solid var(--border); padding: 12px 0; column-gap: 12px; }
+.guide ol li::before {
   content: counter(step); counter-increment: step; display: grid; place-items: center;
   color: var(--ink); background: var(--selected); width: 28px; height: 28px; border-radius: 50%; font-weight: 600;
 }
 .guide p { margin-top: 3px; }
+.guide-choice { margin-block: 9px; }
+.directory { width: 100%; margin-top: 6px; }
 .columns { display: grid; grid-template-columns: 205px minmax(0, 1fr); gap: 16px; align-items: start; }
 aside h2 { min-height: 32px; }
 .profile-count { margin-top: 6px; }

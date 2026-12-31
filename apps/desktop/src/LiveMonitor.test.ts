@@ -20,7 +20,7 @@ const read = vi.fn()
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   read.mockReset().mockResolvedValue(base)
   mockIPC((command, args) => {
     if (command === 'sample_target') return read(args)
@@ -85,6 +85,27 @@ it('stays paused after hiding, preserves the last sample and resumes with a new 
   expect(read).toHaveBeenCalledTimes(3)
   panel.unmount()
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each([-1, 4000, 3_600_000])('discards an in-flight snapshot after a clock change of %i ms', async jump => {
+  let finish!: (result: Sample) => void
+  read.mockResolvedValueOnce(base)
+    .mockReturnValueOnce(new Promise<Sample>(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(second)
+  const panel = mount(LiveMonitor, { props: { target, visible: true } })
+  await flushPromises()
+  await advance(2000)
+  vi.setSystemTime(Date.now() + jump)
+  finish({ ...second, workingSet: 512 * 1048576 })
+  await flushPromises()
+  expect(panel.text()).toContain('采样中断')
+  expect(panel.text()).not.toContain('512.0 MiB')
+  await advance(1999)
+  expect(read).toHaveBeenCalledTimes(2)
+  await advance(1)
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(panel.get('.metrics').text()).toContain('CPU无数据')
+  expect(panel.text()).not.toContain('采样中断')
 })
 
 it('never overlaps slow reads or reuses a response after the panel closes', async () => {

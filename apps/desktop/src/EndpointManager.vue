@@ -150,13 +150,15 @@ function result(id: number) {
         <ul v-if="affected.length">
           <li v-for="entry in affected" :key="entry.key"><bdi dir="ltr">{{ entry.path }}</bdi></li>
         </ul>
+        <p v-if="affected.length">对应的启动组合和托盘快捷启动也将使用新入口。</p>
+        <p>引用这个入口的 Chrome 独立环境需要重新确认入口后才能启动。</p>
         <div class="row hint">
           <button type="button" :disabled="busy" @click="view = 'edit'">返回编辑</button>
           <button type="button" class="primary" :disabled="busy" @click="save">确认修改</button>
         </div>
       </div>
       <div v-else-if="previous && view === 'remove'" class="row">
-        <p>移除「{{ previous.name }} · {{ previous.port }}」？仅移除本机记录。</p>
+        <p>移除「{{ previous.name }} · {{ previous.port }}」？引用它的 Chrome 独立环境需要重新选择入口，已有浏览器数据会保留。</p>
         <button type="button" :disabled="busy" @click="view = 'list'">取消</button>
         <button type="button" class="primary" :disabled="busy || !!users(previous.id).length" @click="remove">确认移除</button>
       </div>

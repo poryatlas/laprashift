@@ -1,4 +1,4 @@
-use super::{Failure, Probe, Result, Target, MAX_EVENTS};
+use super::{Action, Failure, Probe, Result, Target, MAX_EVENTS};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -7,6 +7,7 @@ use std::fmt::Write;
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Source {
     Launch,
+    Stop,
     Quality,
     Traffic,
     Resource,
@@ -37,19 +38,18 @@ impl Entry {
         at: u64,
         app: Option<String>,
         port: Option<u16>,
-        restart: bool,
+        action: Action,
         skydive: bool,
         status: &str,
         error: Option<&str>,
     ) -> Self {
-        let label = match (restart, status) {
-            (true, "submitted") => "已提交正常重启",
-            (_, "submitted") => "已提交启动",
-            (_, "verified") => "内置启动验证通过",
-            (_, "unconfirmed") => "未确认退出，未重开",
-            (_, "closed") => "已退出，未能重开",
-            (_, "failed") => "启动失败",
-            (true, _) => "跳过重启",
+        if action != Action::Start {
+            return Self::stop(at, app, action == Action::Kill, skydive, status, error);
+        }
+        let label = match status {
+            "submitted" => "已提交启动",
+            "verified" => "内置启动验证通过",
+            "failed" => "启动失败",
             _ => "跳过启动",
         };
         let detail = match error {
@@ -75,6 +75,51 @@ impl Entry {
             level,
             skydive,
             source: Source::Launch,
+            node: None,
+            detail: detail.into(),
+        }
+    }
+
+    fn stop(
+        at: u64,
+        app: Option<String>,
+        force: bool,
+        skydive: bool,
+        status: &str,
+        error: Option<&str>,
+    ) -> Self {
+        let label = match (force, status) {
+            (false, "closed") => "已退出",
+            (true, "closed") => "已强制结束",
+            (false, "unconfirmed") => "未确认退出",
+            (true, "unconfirmed") => "强制结束后未确认退出",
+            (false, _) => "跳过正常退出",
+            (true, _) => "跳过强制结束",
+        };
+        let detail = match error {
+            Some("not_running") => "应用已不在运行",
+            Some("stop_unsupported") => "请在应用内退出",
+            Some("instance_changed" | "target_changed" | "saved_changed" | "stale_plan") => {
+                "目标已变化，请重新检查当前实例"
+            }
+            Some("exit_timeout") => "等待退出超时，未追加结束请求",
+            Some("exit_failed") => "应用拒绝或退出请求失败，未强制结束",
+            Some("kill_failed") => "无法强制结束桌面主进程",
+            Some(_) => "请复查应用位置、版本与进程身份",
+            None => "已确认原桌面实例退出",
+        };
+        Self {
+            at,
+            app,
+            port: None,
+            label,
+            level: if error.is_some_and(|e| e != "not_running") {
+                Level::Warning
+            } else {
+                Level::Info
+            },
+            skydive,
+            source: Source::Stop,
             node: None,
             detail: detail.into(),
         }
@@ -211,6 +256,7 @@ struct Evidence {
     resource: bool,
     application: bool,
     launch: bool,
+    stop: bool,
 }
 
 impl Evidence {
@@ -241,6 +287,9 @@ impl Evidence {
         }
         if self.launch {
             advice.push("有启动操作未通过检查。查看启动事件的原因，先核对现有实例与入口。");
+        }
+        if self.stop {
+            advice.push("有结束操作未完成。请重新检查当前实例，必要时在应用内退出。");
         }
         if self.missing {
             advice.push("检测或采样存在缺口。请对照休眠、暂停与采集状态，缺口不计作网络失败。");
@@ -287,6 +336,7 @@ impl View {
             match e.source {
                 Source::Resource => evidence.resource = true,
                 Source::Launch => evidence.launch = true,
+                Source::Stop => evidence.stop = true,
                 _ => {}
             }
         }
@@ -459,7 +509,11 @@ impl View {
             text.push('\n');
         }
         let labels: BTreeSet<_> = self.events.iter().map(|e| e.label).collect();
-        let _ = writeln!(text, "事件 {} 条（启动仅限本次运行）", self.events.len());
+        let _ = writeln!(
+            text,
+            "事件 {} 条（启动与结束仅限本次运行）",
+            self.events.len()
+        );
         for label in labels {
             let _ = writeln!(
                 text,

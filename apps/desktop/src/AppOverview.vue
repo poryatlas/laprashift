@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { Activity, Pause, Play, RefreshCw, RotateCcw, Plus } from '@lucide/vue'
+import { Activity, Pause, Play, RefreshCw, Square, Plus } from '@lucide/vue'
+import LaunchControls from './LaunchControls.vue'
 import GroupBar from './GroupBar.vue'
 import { routeName, type Preferences, type Saved } from './preferences'
 import { codexEvidence, codexLaunch, codexName, explain, savedPath, time } from './session'
@@ -42,7 +43,7 @@ function memory(bytes: number | null | undefined) {
     <div v-if="!rows.length" class="empty">
       <Activity :size="26" aria-hidden="true" />
       <h2>把常用应用放到这里</h2>
-      <p>先选择应用并保存启动偏好。以后可以在这里查看资源占用和本机连接，或一次补开多个应用。</p>
+      <p>选择应用后点「加入常用」，即可查看资源占用和本机连接，或一次启动多个应用。</p>
       <button type="button" class="primary" @click="emit('add')"><Plus :size="16" />选择应用</button>
     </div>
     <template v-else>
@@ -77,7 +78,7 @@ function memory(bytes: number | null | undefined) {
             <input type="checkbox" v-model="selected" :value="entry.key" :aria-label="'选择 ' + name + ' · ' + savedPath(entry.path)"
               :disabled="locked || reviewing || groupView === 'remove'" />
             <button type="button" class="open" :disabled="locked || reviewing || groupView !== 'list'" :title="savedPath(entry.path)" @click="emit('open', entry)">
-              <span><bdi>{{ name }}</bdi><small>下次 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}</small></span>
+              <span><bdi>{{ name }}</bdi><small>默认 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}</small></span>
             </button>
           </div>
           <p v-if="reading?.error" class="error missing">{{ explain(reading.error) }}</p>
@@ -91,9 +92,13 @@ function memory(bytes: number | null | undefined) {
           </template>
           <button v-if="relinkHint(name)" type="button" class="relink" :aria-label="'重新关联 ' + name + ' · ' + savedPath(entry.path)" :aria-expanded="relinking === entry.key"
             :disabled="locked || reviewing || groupView !== 'list'" @click="previewRelink(entry.key)">重新关联</button>
+          <div v-if="groupView === 'list' && !relinking" class="controls">
+            <LaunchControls :entry="entry" :running="reading?.sample ? !!reading.sample.processes : undefined"
+              :disabled="locked || reviewing" @refresh="refresh" />
+          </div>
           <section v-if="relinking === entry.key" class="relink-panel" aria-label="重新关联应用" aria-live="polite">
             <h2 id="relink-title" tabindex="-1">重新关联 <bdi>{{ name }}</bdi></h2>
-            <p>应用升级通过核验后会自动沿用原偏好。重新关联会核对当前安装并保存路径，不会启动或重启应用。</p>
+            <p>应用升级通过核验后会自动沿用原偏好。重新关联只核对当前安装并保存路径。</p>
             <p>保存时路径　<bdi dir="ltr">{{ entry.path }}</bdi></p>
             <p v-if="candidate">当前路径　<bdi dir="ltr">{{ candidate.path }}</bdi></p>
             <p>保留启动方式 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}
@@ -118,27 +123,28 @@ function memory(bytes: number | null | undefined) {
       <p class="note">点击应用名查看详情。CPU 需要连续两次采样，工作集含共享内存。回环 TCP 端口仅供参考，无法证明代理生效。</p>
       <div v-if="!reviewing && !work && groupView === 'list'" class="bar actions-bar">
         <strong class="grow">已选 {{ selected.length }} 个</strong>
-        <button type="button" id="restart-selected" :disabled="locked || !selected.length" @click="prepare('restart')">
-          <RotateCcw :size="15" aria-hidden="true" />正常重启…
+        <button type="button" id="stop-selected" :disabled="locked || !selected.length" @click="prepare('stop')">
+          <Square :size="15" aria-hidden="true" />结束所选…
         </button>
         <button type="button" id="start-selected" class="primary" :disabled="locked || !selected.length" @click="prepare('start')">
-          <Play :size="15" aria-hidden="true" />补开未运行…
+          <Play :size="15" aria-hidden="true" />启动未运行项…
         </button>
       </div>
       <p v-if="work" role="status" class="note">
-        {{ work === 'prepare' ? '正在核对文件、进程和启动条件…' : action === 'restart' ? '正在等待确认或应用正常退出，请勿重复操作…' : '正在按顺序提交启动请求…' }}
+        {{ work === 'prepare' ? '正在核对应用和进程…' : action === 'stop' ? '正在等待确认或应用正常退出…' : '正在按顺序提交启动请求…' }}
       </p>
       <p v-if="issue && !relinking" class="note error" role="alert">{{ issue }}</p>
       <div v-if="report.length && !work" class="report" aria-live="polite">
         <h2 ref="reportHeading" tabindex="-1">
           <bdi v-if="groupName">{{ groupName }}</bdi>
-          {{ action === 'restart' ? '正常重启' : '补开未运行' }} · {{ reviewing ? '预检' : '执行结果' }}
+          {{ action === 'stop' ? '结束所选' : '启动未运行项' }} · {{ reviewing ? '预检' : '执行结果' }}
         </h2>
-        <p v-if="reviewing && action === 'restart' && ready" class="warning">
-          请先保存工作，结束通话、直播和远端任务。下一步由 Windows 确认。未能正常退出的应用不会重开，也不会强退。
+        <p v-if="reviewing && action === 'stop' && ready" class="warning">
+          请先保存工作，结束通话和直播。只请求正常退出，应用可以拒绝。不会强退或再次启动。
         </p>
-        <p v-else-if="reviewing">只会执行通过预检的项目。确认有效期为两分钟。</p>
-        <p v-else>已提交仅代表系统接受了启动请求。请刷新核对进程和连接。</p>
+        <p v-else-if="reviewing">只执行通过预检的项目。<template v-if="action === 'start'">使用已保存的默认入口，忽略「仅这次」。</template>确认有效期为两分钟。</p>
+        <p v-else-if="action === 'start'">已提交仅代表系统接受了启动请求。请核对上方的进程和连接快照。</p>
+        <p v-else>已重新检查进程。要再次打开应用，请单独点击「启动」。</p>
         <div class="outcome" v-for="result in report" :key="result.key">
           <strong>{{ label[result.status] }}</strong>
           <div>
@@ -152,9 +158,9 @@ function memory(bytes: number | null | undefined) {
               </template>
             </p>
             <p v-if="result.pids.length">PID {{ result.pids.join('、') }}</p>
-            <p v-if="result.status === 'ready' || result.status === 'submitted'">
+            <p v-if="action === 'start' && (result.status === 'ready' || result.status === 'submitted')">
               {{ result.port ? 'HTTP 127.0.0.1:' + result.port + ' · --proxy-server' : '沿用原设置' }}
-              <template v-if="result.adapter === 'discord'"> · ALL_PROXY</template>
+              <template v-if="result.port && result.adapter === 'discord'"> · ALL_PROXY</template>
               <template v-if="result.port && (result.adapter === 't3' || result.adapter === 'codex')"> · HTTP_PROXY、HTTPS_PROXY、NODE_USE_ENV_PROXY、NO_PROXY</template>
             </p>
             <p v-if="result.error" class="error">{{ result.status === 'submitted' && result.error !== 'codex_early_exit' ? '启动后检查未完成。' : '' }}{{ explain(result.error) }}</p>
@@ -163,7 +169,7 @@ function memory(bytes: number | null | undefined) {
         <div class="bar">
           <button type="button" id="dismiss-batch" @click="clear">{{ reviewing ? '取消' : '收起结果' }}</button>
           <button type="button" id="confirm-batch" v-if="reviewing && ready" class="primary" :disabled="locked" @click="submit">
-            {{ action === 'restart' ? '继续确认重启' : '确认启动' }} {{ ready }} 个应用
+            {{ action === 'stop' ? '正常退出' : '确认启动' }} {{ ready }} 个应用
           </button>
         </div>
       </div>
@@ -194,6 +200,7 @@ input { accent-color: var(--ink); width: 16px; height: 16px; margin: 0; flex-shr
 .note { margin-top: 10px; }
 .missing { grid-column: 2 / -2; }
 .relink { min-height: 30px; padding-inline: 6px; }
+.controls { grid-column: 1 / -1; min-width: 0; }
 .relink-panel { grid-column: 1 / -1; min-width: 0; display: grid; gap: 7px; padding: 12px; border-radius: 9px; background: var(--wash); }
 .relink-panel bdi { color: var(--ink); }
 .report { margin-top: 14px; background: var(--wash); border-radius: 9px; padding: 14px; display: grid; gap: 9px; }

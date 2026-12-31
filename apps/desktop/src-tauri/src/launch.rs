@@ -464,7 +464,7 @@ pub(crate) async fn submit_launch(
             history.launch(
                 binding,
                 port,
-                false,
+                batch::Action::Start,
                 session.skydive,
                 report.request,
                 report.error,

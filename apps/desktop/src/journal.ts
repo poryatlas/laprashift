@@ -4,7 +4,7 @@ import { formatMs } from './qualityReport'
 import { savedName } from './session'
 import { historyDate, nodeName } from './trafficReport'
 
-export const sources = { launch: '启动', quality: '质量', traffic: '流量', resource: '资源' }
+export const sources = { launch: '启动', stop: '结束', quality: '质量', traffic: '流量', resource: '资源' }
 export const levels = { info: '信息', warning: '异常', recovery: '恢复' }
 
 export interface Entry {

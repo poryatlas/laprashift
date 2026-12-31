@@ -36,6 +36,10 @@
           document.querySelector('#chrome-page:enabled')?.click()
           return false
         }
+        if (document.querySelector('#chrome-environments[aria-pressed="true"]')) {
+          document.querySelector('#chrome-windows:enabled')?.click()
+          return false
+        }
         if (!document.querySelector('#chrome-register:enabled') ||
             !document.querySelector('#chrome-link:disabled') ||
             document.querySelector('.chrome [role="alert"]')) return false
@@ -137,22 +141,21 @@
     } else if (stage === 'preferences') {
       if (!document.querySelector('#inspect') || document.querySelector('#launch')) return false
       if (!document.querySelector('.identity')?.textContent.includes('Skydive')) return false
-      document.querySelector('#preferences').click()
       root.dataset.codex = 'route'
     } else if (stage === 'route') {
       const choice = document.querySelector('.next select')
       if (!choice) return false
-      choice.value = 'true'
+      choice.value = 'manual'
       choice.dispatchEvent(new Event('change', { bubbles: true }))
       root.dataset.codex = 'port'
     } else if (stage === 'port') {
-      const field = document.querySelector('#next-port')
+      const field = document.querySelector('#port')
       if (!field) return false
       field.value = String(port)
       field.dispatchEvent(new Event('input', { bubbles: true }))
       root.dataset.codex = 'save'
     } else if (stage === 'save') {
-      document.querySelector('#save-next').click()
+      document.querySelector('.next .commit').click()
       root.dataset.codex = 'saved'
     } else if (stage === 'saved') {
       if (!document.querySelector('.favorite')?.textContent.includes(String(port))) return false
@@ -174,11 +177,12 @@
     return false
   }
   if (root.dataset.submitted) {
-    if (!document.querySelector('.diagnostics')?.textContent.includes('验证程序已收到预览中的参数')) return false
     // The hidden test uses a fresh in-memory preferences store. Exercise the
     // actual Vue navigation, command allowlist, and named endpoint round trip.
     const page = root.dataset.page
     if (!page) {
+      // The launch result is intentionally unmounted when leaving this page.
+      if (!document.querySelector('.diagnostics')?.textContent.includes('验证程序已收到预览中的参数')) return false
       const tab = document.querySelector('#overview')
       if (!tab || tab.disabled) return false
       tab.click()
@@ -229,6 +233,8 @@
       if (document.querySelector('#journal-hours')?.value !== '24') return false
       document.querySelector('#chrome-page').click()
       root.dataset.page = 'chrome'
+    } else if (page === 'chrome' && document.querySelector('#chrome-environments[aria-pressed="true"]')) {
+      document.querySelector('#chrome-windows').click()
     } else if (page === 'chrome' && document.querySelector('#chrome-windows[aria-pressed="true"]')) {
       // Native IPC rejects a status read from a windowless fixture, even
       // before Vue receives its first visibility event.
@@ -268,7 +274,12 @@
     if (!stage && document.querySelector('#home-page[aria-pressed="true"]') &&
         document.querySelector('.dashboard') && document.querySelector('#settings-page:enabled')) {
       // A stale dist can still navigate correctly inside a newer native binary.
-      if (document.querySelector('.build-label')?.textContent !== 'Windows · ' + expectedVersion) {
+      const channel = expectedVersion.includes('-rc.') ? '候选版'
+        : expectedVersion.includes('-') ? '预览版' : '正式版'
+      const label = document.querySelector('.build-label')
+      const expected = channel + ' · ' + expectedVersion
+      if (label?.textContent !== expected || !label.title.startsWith(expected + ' · 构建号 ') ||
+          !/构建号 \d{14} · 构建时间 /.test(label.title)) {
         return 'version-mismatch'
       }
       document.querySelector('#settings-page').click()

@@ -88,16 +88,16 @@ fn proxy_evidence_requires_the_exact_route_and_a_surviving_group_member() {
     assert!(!owners.matches(&BTreeMap::from([(41, 100), (43, 101)])));
 }
 
-fn run_once(saved: &Saved, expected: Option<&restart::Group>) -> Result<std::process::Child> {
-    let target = saved.resolve()?;
-    crate::launch::tests::require_trial_build(&target);
-    assert_eq!(target.binding().as_ref(), Some(&saved.key));
-    let mut session = Session::default();
+fn prepare_trial(saved: &Saved, expected: Option<&restart::Group>) -> Result<Pending> {
     let action = if expected.is_some() {
-        Action::Restart
+        Action::Stop
     } else {
         Action::Start
     };
+    let target = resolve(saved, action)?;
+    crate::launch::tests::require_trial_build(&target);
+    assert_eq!(target.binding().as_ref(), Some(&saved.key));
+    let mut session = Session::default();
     let entries = std::slice::from_ref(saved);
     let preview = session.preflight(entries, vec![saved.key.clone()], action)?;
     let row = &preview.rows[0];
@@ -110,8 +110,13 @@ fn run_once(saved: &Saved, expected: Option<&restart::Group>) -> Result<std::pro
         return Err("instance_changed");
     }
     assert!(session.take_batch(preview.plan).is_err());
+    Ok(plan)
+}
+
+fn start_once(saved: &Saved) -> Result<std::process::Child> {
+    let plan = prepare_trial(saved, None)?;
     let _ = crate::launch::tests::DESKTOP_CHILD.take();
-    let results = plan.execute(entries);
+    let results = plan.execute(std::slice::from_ref(saved));
     let row = &results[0];
     println!(
         "{} status={} error={:?}",
@@ -123,6 +128,25 @@ fn run_once(saved: &Saved, expected: Option<&restart::Group>) -> Result<std::pro
     crate::launch::tests::DESKTOP_CHILD
         .take()
         .ok_or("missing_child")
+}
+
+fn stop_once(saved: &Saved, expected: &restart::Group) -> Result<()> {
+    let plan = prepare_trial(saved, Some(expected))?;
+    assert_eq!(plan.action, Action::Stop);
+    assert!(plan.items[0].row.port.is_none());
+    assert!(crate::launch::tests::DESKTOP_CHILD.take().is_none());
+    let entries = std::slice::from_ref(saved);
+    let results = plan.execute(entries);
+    let row = &results[0];
+    if row.status != "closed" {
+        return Err(row.error.unwrap_or("exit_failed"));
+    }
+    assert!(row.error.is_none());
+    assert!(crate::launch::tests::DESKTOP_CHILD.take().is_none());
+    let preview = Session::default().preflight(entries, vec![saved.key.clone()], Action::Stop)?;
+    assert_eq!(preview.rows[0].status, "skipped");
+    assert_eq!(preview.rows[0].error, Some("not_running"));
+    Ok(())
 }
 
 fn same_desktop(child: &mut std::process::Child, main: u32) -> Result<()> {
@@ -167,7 +191,7 @@ fn observe(saved: &Saved, mut child: std::process::Child) -> Result<(restart::Gr
     }
     let group = restart::capture(&target)?;
     // A PID alone may have been recycled. The original process handle must
-    // still be live *after* capturing the restart group's creation timestamps.
+    // still be live *after* capturing the desktop group's creation timestamps.
     same_desktop(&mut child, group.main_pid())?;
     let endpoint_seen = owners.matches(group.members());
     println!("resources_available={resources} observed_local_proxy={endpoint_seen}");
@@ -198,14 +222,12 @@ impl PendingClose {
             return Err("already_running");
         }
         self.0 = Some(kind);
-        observe(saved, run_once(saved, None)?)
+        observe(saved, start_once(saved)?)
     }
 
-    fn finish(mut self, target: &Target, group: &restart::Group) -> Result<()> {
+    fn finish(mut self, saved: &Saved, group: &restart::Group) -> Result<()> {
         if self.0.is_some() {
-            let mut requested = false;
-            restart::close(target, group, &mut requested)?;
-            assert!(requested && !target.launch_blocked_by_instance()?);
+            stop_once(saved, group)?;
             self.0 = None;
             println!("test_desktop_closed=true");
         }
@@ -221,15 +243,14 @@ impl Drop for PendingClose {
     }
 }
 
-// Test the other initial state without borrowing the original test's consent.
-// A live T3 desktop must be explicitly identified and already using this port.
-// Only a Discord process started and verified by this run may be closed.
+// A live desktop requires separate consent bound to its PID and creation time.
+// Never start a replacement, even when all observed members exited normally.
 #[test]
-#[ignore = "explicit opt-in: restart an identified T3 or start, restart and close a test Discord"]
-fn preserve_installed_desktop_state() -> Result<()> {
+#[ignore = "explicit opt-in: normal stop only, leaves the identified desktop closed"]
+fn installed_desktop_stop() -> Result<()> {
     let (kind, expected) = match env::var("LAPRASHIFT_ACCEPT_DESKTOP").as_deref() {
-        Ok("start-restart-close-discord-1.0.9275") => ("discord", Capability::DiscordStable),
-        Ok("restart-running-t3-0.1.18") => ("t3", Capability::T3Code),
+        Ok("stop-only-discord-1.0.9275") => ("discord", Capability::DiscordStable),
+        Ok("stop-only-t3-0.1.18") => ("t3", Capability::T3Code),
         _ => return Err("explicit_opt_in_required"),
     };
     let target = Target::select(kind, 0)?.ok_or("missing")?;
@@ -237,41 +258,21 @@ fn preserve_installed_desktop_state() -> Result<()> {
     crate::launch::tests::require_trial_build(&target);
     let mut saved = entry(&target.path);
     saved.port = Some(PORT);
-    check_route(&target, saved.port)?;
-    let mut trial = PendingClose(None);
-    let (before, initial_proxy) = if expected == Capability::T3Code {
-        let mut owners = ProxyOwners::default();
-        owners.sample(&target)?;
-        let group = restart::capture(&target)?;
-        let main = group.main_pid();
-        let identity = format!("{main}:{}", group.members()[&main]);
-        if env::var("LAPRASHIFT_ACCEPT_INSTANCE").as_deref() != Ok(identity.as_str())
-            || !owners.matches(group.members())
-        {
-            return Err("instance_changed");
-        }
-        (group, true)
-    } else {
-        trial.start(kind, &target, &saved)?
-    };
-    let child = run_once(&saved, Some(&before))?;
-    let (after, connected) = observe(&saved, child)?;
-    trial.finish(&target, &after)?;
-    assert_ne!(before, after);
-    assert!(
-        initial_proxy && connected,
-        "proxy not observed on both desktops"
-    );
-    println!("{kind}: original running state restored, new desktop verified");
-    Ok(())
+    let group = restart::capture(&target)?;
+    let main = group.main_pid();
+    let identity = format!("{main}:{}", group.members()[&main]);
+    if env::var("LAPRASHIFT_ACCEPT_INSTANCE").as_deref() != Ok(identity.as_str()) {
+        return Err("instance_changed");
+    }
+    stop_once(&saved, &group)
 }
 
 #[test]
-#[ignore = "explicit opt-in only: normally restart an installed desktop, never a shared host"]
+#[ignore = "explicit opt-in: start and observe a test desktop, then separately request normal exit"]
 fn installed_desktop_roundtrip() -> Result<()> {
     let (kind, expected) = match env::var("LAPRASHIFT_ACCEPT_DESKTOP").as_deref() {
-        Ok("restart-discord-1.0.9275") => ("discord", Capability::DiscordStable),
-        Ok("start-restart-close-t3-0.1.18") => ("t3", Capability::T3Code),
+        Ok("start-stop-discord-1.0.9275") => ("discord", Capability::DiscordStable),
+        Ok("start-stop-t3-0.1.18") => ("t3", Capability::T3Code),
         _ => return Err("explicit_opt_in_required"),
     };
     let target = Target::select(kind, 0)?.ok_or("missing")?;
@@ -280,15 +281,9 @@ fn installed_desktop_roundtrip() -> Result<()> {
     let mut saved = entry(&target.path);
     check_route(&target, Some(PORT))?;
     let mut trial = PendingClose(None);
-    let before = if expected == Capability::T3Code {
-        trial.start(kind, &target, &saved)?.0
-    } else {
-        restart::capture(&target)?
-    };
     saved.port = Some(PORT);
-    let child = run_once(&saved, Some(&before))?;
-    let (after, connected) = observe(&saved, child)?;
-    trial.finish(&target, &after)?;
+    let (group, connected) = trial.start(kind, &target, &saved)?;
+    trial.finish(&saved, &group)?;
     assert!(connected, "no local proxy socket observed during the trial");
     Ok(())
 }

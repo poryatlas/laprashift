@@ -36,7 +36,7 @@ beforeEach(() => {
   start.mockReset().mockResolvedValue(running)
   stop.mockReset().mockResolvedValue(stopped)
   clear.mockReset().mockResolvedValue({ revision: 7, current: null })
-  sample.mockReset()
+  sample.mockReset().mockResolvedValue([])
   mockIPC((name, args) => {
     if (name === 'chrome_schedule_status') return null
     if (name === 'read_preferences') return preferences()
@@ -172,8 +172,28 @@ it('marks an old snapshot as unknown on sync errors, then recovers after a tray 
   expect(app.text()).not.toContain('状态未知')
 })
 
+it('drops an expired comparison even if wall time only advanced slightly', async () => {
+  const app = await openCenter()
+  await app.get('.compare select').setValue('two')
+  await app.get('#quality-port').setValue('9000')
+  let finish!: (rows: unknown) => void
+  sample.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+  await app.get('#read-connection').trigger('click')
+  clock.mockReturnValue(30_000)
+  finish([{ key: 'two', error: null, sample: {
+    at: 1700000000000, processes: 2, tcpConnections: 1, ports: [9000],
+  } }])
+  await flushPromises()
+  expect(app.get('.compare').text()).toContain('快照已过期')
+  expect(app.find('.compare .snapshot').exists()).toBe(false)
+  expect(app.get('#read-connection').attributes('disabled')).toBeUndefined()
+})
+
 it('compares only the requested application and discards snapshots after port or session changes', async () => {
   const app = await openCenter()
+  expect(sample).toHaveBeenCalledExactlyOnceWith({}) // passive dashboard snapshot only
+  sample.mockClear()
   const rows = [{ key: 'two', error: null, sample: {
     at: 1700000000000, processes: 2, tcpConnections: 1, ports: [9000],
   } }]

@@ -38,6 +38,9 @@ test("AI fixture limits failure reports to known stages, completed checks and bo
 test("AI fixture does not print filesystem errors or CLI arguments on startup failure", () => {
   const script = fileURLToPath(new URL("./chrome-ai-flow/run.mjs", import.meta.url));
   const result = spawnSync(process.execPath, [script, "synthetic-private/missing.exe", "100", "synthetic-plan"], {
+    // This is a local startup failure. Keep Node's optional env-proxy
+    // initialization warning out of the fixture's stderr contract.
+    env: { ...process.env, NODE_USE_ENV_PROXY: "0" },
     encoding: "utf8", timeout: 5000,
   });
   assert.equal(result.status, 1);

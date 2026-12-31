@@ -16,7 +16,7 @@ const second = { ...base, at: base.at + 5000, cpuTicks: '9007199304740993', priv
 const sample = vi.fn()
 enableAutoUnmount(afterEach)
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   sample.mockReset().mockResolvedValue(base)
   mockIPC((command, args) => {
     if (command === 'chrome_memory') return sample(args)
@@ -86,6 +86,28 @@ it('starts a new tab comparison without interrupting memory when one profile los
   await advance(5000)
   expect(panel.get('.delta').text()).toContain('15 秒内，内存增加')
   expect(panel.get('.delta').text()).toContain('5 秒内，已授权标签数增加 1')
+})
+
+it('drops a pre-sleep memory reply even if the document stayed visible', async () => {
+  let finish!: (result: ChromeSample) => void
+  sample.mockResolvedValueOnce(base)
+    .mockReturnValueOnce(new Promise<ChromeSample>(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(second)
+  const panel = mount(ChromeMemory, { props })
+  await panel.get('#chrome-live-toggle').trigger('click')
+  await flushPromises()
+  await advance(5000)
+  await advance(10_000)
+  finish({ ...second, privateWorkingSet: 999 * mib })
+  await flushPromises()
+  expect(panel.text()).not.toContain('999.0 MiB')
+  expect(panel.find('.delta').exists()).toBe(false)
+  expect(sample).toHaveBeenCalledTimes(2)
+  await advance(5000)
+  expect(sample).toHaveBeenCalledTimes(3)
+  expect(panel.get('.metrics').text()).toContain('512.0 MiB')
+  expect(panel.get('.metrics').text()).toContain('CPU—')
+  expect(panel.find('.delta').exists()).toBe(false)
 })
 
 it('never overlaps slow samples or accepts late results, and stays paused after hiding', async () => {

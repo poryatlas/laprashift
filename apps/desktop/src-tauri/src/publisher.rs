@@ -30,6 +30,7 @@ use windows_sys::Win32::{
 pub(crate) enum Product {
     Discord([u32; 3]),
     T3,
+    Chrome,
 }
 
 impl Product {
@@ -37,6 +38,7 @@ impl Product {
         let publisher = match self {
             Self::Discord(_) => "Discord Inc.",
             Self::T3 => "T3 Tools Inc",
+            Self::Chrome => "Google LLC",
         };
         value
             .iter()
@@ -46,6 +48,10 @@ impl Product {
 
     fn matches(self, version: [u32; 4], name: &str, original: Option<&str>) -> bool {
         match self {
+            Self::Chrome => {
+                name == "Google Chrome"
+                    && original.is_some_and(|s| s.eq_ignore_ascii_case("chrome.exe"))
+            }
             Self::Discord([major, minor, build]) => {
                 version >= [1, 0, 9275, 0]
                     && version == [major, minor, build, 0]
@@ -240,6 +246,16 @@ mod tests {
         assert!(!discord.matches([1, 0, 10000, 0], "Discord", original));
         assert!(Product::Discord([1, 0, 10000]).matches([1, 0, 10000, 0], "Discord", original));
         assert!(!Product::Discord([1, 0, 9274]).matches([1, 0, 9274, 0], "Discord", original));
+    }
+
+    #[test]
+    fn chrome_requires_the_release_browser_product() {
+        let chrome = Product::Chrome;
+        let version = [159, 0, 8154, 113];
+        assert!(chrome.matches(version, "Google Chrome", Some("CHROME.EXE")));
+        assert!(!chrome.matches(version, "Google Chrome", Some("setup.exe")));
+        assert!(!chrome.matches(version, "Google Chrome for Testing", Some("chrome.exe")));
+        assert!(!chrome.matches(version, "Google Chrome", None));
     }
 
     #[test]

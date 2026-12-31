@@ -192,6 +192,39 @@ impl Preferences {
         })
     }
 
+    // Route edits cannot add a binding or change a path. Recheck the row and
+    // the endpoint under the write lock after slow installation verification.
+    fn set_route(
+        &mut self,
+        before: &Saved,
+        port: Option<u16>,
+        endpoint: Option<u32>,
+        skydive: Option<bool>,
+    ) -> Result<()> {
+        let index = self
+            .entries
+            .iter()
+            .position(|row| row == before)
+            .ok_or("saved_changed")?;
+        let mut next = before.clone();
+        next.port = port;
+        next.endpoint = endpoint;
+        if let Some(value) = skydive {
+            next.skydive = value;
+        }
+        if port == Some(0) {
+            return Err("invalid_port");
+        }
+        if !self.matches_endpoint(&next) {
+            return Err("endpoint_changed");
+        }
+        if next.skydive {
+            self.version = 3;
+        }
+        self.entries[index] = next;
+        Ok(())
+    }
+
     fn put(&mut self, entry: Saved) -> Result<()> {
         if !self.matches_endpoint(&entry) {
             return Err("endpoint_changed");
@@ -299,9 +332,33 @@ impl Preferences {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct View {
+struct SavedView {
     #[serde(flatten)]
-    prefs: Preferences,
+    saved: Saved,
+    supports_proxy: bool,
+    can_stop: bool,
+}
+
+impl From<&Saved> for SavedView {
+    fn from(item: &Saved) -> Self {
+        let (supports_proxy, can_stop) = item.controls();
+        Self {
+            saved: item.clone(),
+            supports_proxy,
+            can_stop,
+        }
+    }
+}
+
+// Keep UI hints out of the strict preferences / backup schema.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct View {
+    version: u32,
+    resident: bool,
+    entries: Vec<SavedView>,
+    endpoints: Vec<Endpoint>,
+    groups: Vec<Group>,
     warning: Option<&'static str>,
     tray_available: bool,
 }
@@ -357,7 +414,11 @@ impl Store {
 
     fn view(&self, app: &tauri::AppHandle) -> View {
         View {
-            prefs: self.prefs.clone(),
+            version: self.prefs.version,
+            resident: self.prefs.resident,
+            entries: self.prefs.entries.iter().map(SavedView::from).collect(),
+            endpoints: self.prefs.endpoints.clone(),
+            groups: self.prefs.groups.clone(),
             warning: self.warning,
             tray_available: tray::available(app),
         }
@@ -504,6 +565,21 @@ pub(crate) fn entries(app: &tauri::AppHandle) -> Result<Vec<Saved>> {
     Ok(store.prefs.entries.clone())
 }
 
+pub(crate) fn endpoint_binding(app: &tauri::AppHandle, id: u32) -> Result<(String, u16)> {
+    let state = app.state::<State>();
+    let store = state.lock().map_err(|_| "settings_unavailable")?;
+    if let Some(reason) = store.warning {
+        return Err(reason);
+    }
+    store
+        .prefs
+        .endpoints
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| (item.name.clone(), item.port))
+        .ok_or("endpoint_changed")
+}
+
 #[tauri::command]
 pub(crate) fn read_preferences(app: tauri::AppHandle) -> Result<View> {
     Ok(app
@@ -608,6 +684,35 @@ pub(crate) async fn save_preference(
 }
 
 #[tauri::command]
+pub(crate) async fn save_route(
+    app: tauri::AppHandle,
+    key: String,
+    port: Option<u16>,
+    endpoint_id: Option<u32>,
+    skydive: Option<bool>,
+) -> Result<View> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let entries = entries(&app)?;
+        let original = entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .ok_or("saved_changed")?;
+        original.unambiguous(&entries)?;
+        let target = original.resolve()?;
+        plan_route(target.capability, false, port)?;
+        let _guard = target.verify_for_launch()?;
+        if skydive.unwrap_or(original.skydive) {
+            validate_skydive(&target)?;
+        }
+        change(&app, |prefs| {
+            prefs.set_route(original, port, endpoint_id, skydive)
+        })
+    })
+    .await
+    .map_err(|_| "settings_write")?
+}
+
+#[tauri::command]
 pub(crate) async fn select_saved(
     app: tauri::AppHandle,
     state: tauri::State<'_, launch::State>,
@@ -675,6 +780,53 @@ mod tests {
             skydive: false,
             endpoint,
         }
+    }
+
+    #[test]
+    fn route_edits_preserve_bindings_and_reject_stale_or_invalid_input() {
+        let mut prefs = Preferences::default();
+        prefs
+            .save_endpoint(None, "Work".into(), 10808, &[])
+            .unwrap();
+        let mut row = saved("a", Some(1));
+        row.skydive = true;
+        prefs.put(row.clone()).unwrap();
+        prefs.put(saved("b", None)).unwrap();
+        prefs.groups.push(Group {
+            id: 1,
+            name: "Pair".into(),
+            keys: prefs.entries.iter().map(|e| e.key.clone()).collect(),
+        });
+        let before = prefs.clone();
+        assert_eq!(
+            prefs.set_route(&row, Some(0), None, None),
+            Err("invalid_port")
+        );
+        assert_eq!(
+            prefs.set_route(&row, Some(10809), Some(1), None),
+            Err("endpoint_changed")
+        );
+        assert_eq!(
+            prefs.set_route(&row, None, Some(1), None),
+            Err("endpoint_changed")
+        );
+        assert_eq!(prefs, before);
+        prefs.set_route(&row, Some(10808), None, None).unwrap();
+        assert_eq!(prefs.entries[0].endpoint, None);
+        assert!(prefs.entries[0].skydive);
+        assert_eq!(
+            prefs.set_route(&row, None, None, None),
+            Err("saved_changed")
+        );
+        let manual = prefs.entries[0].clone();
+        prefs
+            .set_route(&manual, Some(10808), Some(1), None)
+            .unwrap();
+        assert_eq!(prefs, before);
+        let hints = serde_json::to_value(SavedView::from(&row)).unwrap();
+        assert_eq!(hints["canStop"], false);
+        assert_eq!(hints["supportsProxy"], false);
+        assert!(serde_json::to_value(&row).unwrap().get("canStop").is_none());
     }
 
     #[test]

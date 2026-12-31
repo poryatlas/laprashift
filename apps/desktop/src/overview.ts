@@ -1,14 +1,14 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { point, requestSample, type Sample } from './liveMonitor'
+import { point, requestSample, sampleSaved, type Reading, type Sample } from './liveMonitor'
 import { explain, failedReport, savedName } from './session'
 import type { Group, Preferences } from './preferences'
 
 export type GroupView = 'list' | 'edit' | 'remove'
 export type Change = (command: string, args: Record<string, unknown>) => Promise<boolean>
-type Action = 'start' | 'restart'
+type Action = 'start' | 'stop'
 type Status = 'ready' | 'skipped' | 'failed' | 'submitted' | 'closed' | 'unconfirmed'
-interface Outcome {
+export interface Outcome {
   key: string
   path?: string | null
   error: string | null
@@ -18,14 +18,13 @@ interface Outcome {
   port: number | null
   status: Status
 }
-interface Preview { plan: number, rows: Outcome[] }
+export interface Preview { plan: number, rows: Outcome[] }
 interface RelinkPreview { path: string, binding: string }
-interface Reading { key: string, sample: Sample | null, error: string | null }
 interface Props { settings: Preferences, visible: boolean, saving: boolean, change: Change }
 
 export const label: Record<Status, string> = {
   ready: '可执行', skipped: '已跳过', failed: '启动失败', submitted: '已提交启动',
-  closed: '已退出，未能重开', unconfirmed: '已请求退出，未能确认',
+  closed: '已退出', unconfirmed: '已请求退出，未能确认',
 }
 
 export function useOverview(props: Props, notify: (busy: boolean) => void, applied: () => void) {
@@ -73,11 +72,11 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
 
   // A single passive snapshot on entry. Repeating samples require an explicit
   // click, and pause for preflight, confirmation, visibility changes and exit.
-  watch([() => props.visible, live, seconds, revision, work, reviewing, entries] as const,
-    ([visible, repeat, delay, rev, current, confirming, apps], prior, cleanup) => {
+  watch([() => props.visible, live, seconds, revision, work, reviewing, entries, () => props.saving] as const,
+    ([visible, repeat, delay, rev, current, confirming, apps, saving], prior, cleanup) => {
       sampling.value = false
-      if (!visible || current || confirming || !apps.length) return
-      if (!repeat && prior[3] === rev && prior[6] === apps) return
+      if (!visible || current || confirming || saving || !apps.length) return
+      if (!repeat && prior[0] && prior[3] === rev && prior[6] === apps && !prior[7]) return
       let stale = false
       let timer: number | undefined
       let previous = new Map<string, Sample>()
@@ -85,8 +84,15 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
         if (stale) return
         sampling.value = true
         try {
-          const data = await invoke<Reading[]>('sample_saved')
+          const data = await sampleSaved(repeat ? { limitMs: 2 * delay * 1000 } : {})
           if (stale) return
+          if (!data) {
+            lastAt.value = 0
+            readings.value = new Map()
+            previous.clear()
+            sampleError.value = repeat ? '采样中断，等待下一次采样。' : '快照已过期，请手动刷新。'
+            return
+          }
           const baseline = new Map<string, Sample>()
           const next = new Map<string, Reading & { cpu: number | null }>()
           let at = 0
@@ -143,7 +149,7 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
   }
   watch(() => props.settings, () => {
     // The saved route or group list shown during review may have changed.
-    if (relinking.value) clear()
+    if (reviewing.value || work.value === 'prepare') clear()
     else relinkNotice.value = ''
   }, { flush: 'sync' })
   watch(() => props.visible, visible => {
@@ -245,9 +251,10 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
       outcomes.value = await invoke<Outcome[]>('submit_batch', { plan: id })
       selected.value = []
     } catch (error) {
-      if (error === 'restart_cancelled' || error === 'stale_plan') invalidate = false
+      if (error === 'stop_cancelled' || error === 'stale_plan') invalidate = false
       outcomes.value = []
-      issue.value = explain(failedReport(error, true).error)
+      const reason = failedReport(error, true).error
+      issue.value = explain(action.value === 'stop' && reason === 'unknown_result' ? 'stop_unknown' : reason)
     } finally {
       // Once submitted, any single-launch plan may also be stale.
       if (invalidate) applied()
