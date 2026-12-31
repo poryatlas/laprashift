@@ -2,6 +2,7 @@
 //! port gets a fresh session, even if the same Chrome profile reconnects.
 mod model;
 mod registration;
+mod schedule;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -30,6 +31,7 @@ struct State {
     generation: u32,
     listener: Option<tokio::task::JoinHandle<()>>,
     clients: BTreeMap<u32, Client>,
+    scheduler: schedule::Scheduler,
 }
 struct Client {
     task: tokio::task::JoinHandle<()>,
@@ -49,6 +51,7 @@ pub(crate) struct Status {
     damaged: bool,
     listening: bool,
     profiles: Vec<Connected>,
+    schedule: Option<schedule::View>,
 }
 #[derive(Serialize)]
 struct Connected {
@@ -68,6 +71,7 @@ impl State {
         Ok(self.next)
     }
     fn stop(&mut self) {
+        self.scheduler = Default::default();
         self.generation = 0;
         if let Some(task) = self.listener.take() {
             task.abort()
@@ -77,6 +81,7 @@ impl State {
         }
     }
     fn disconnect(&mut self, id: u32) {
+        self.scheduler.reconcile(id, None);
         if let Some(client) = self.clients.remove(&id) {
             client.task.abort()
         }
@@ -97,6 +102,7 @@ impl State {
             damaged,
             listening: self.listener.is_some(),
             profiles,
+            schedule: self.scheduler.view(),
         }
     }
     fn snapshot(&mut self, id: u32, profile: Profile, request: Option<u32>) -> Result<()> {
@@ -119,6 +125,7 @@ impl State {
         {
             return Err("stale");
         }
+        self.scheduler.reconcile(id, Some(&profile));
         client.profile = Some(profile);
         if let Some(request) = request {
             let p = client.pending.as_mut().ok_or("invalid")?;
@@ -186,7 +193,7 @@ impl State {
                     let _ = receive(&weak, id, read, reply).await;
                     if let Some(s) = weak.upgrade() {
                         if let Ok(mut state) = s.lock() {
-                            state.clients.remove(&id);
+                            state.disconnect(id);
                         }
                     }
                 });
@@ -263,11 +270,25 @@ async fn receive(
     }
 }
 
+enum Origin<'a> {
+    Manual,
+    Timer(u32, &'a crate::launch::batch::Gate),
+    Review(schedule::Proof),
+}
+
 impl Service {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         self.0.lock().map_err(|_| "unavailable")
     }
     async fn execute(&self, action: Action, visible: impl Fn() -> bool) -> Result<()> {
+        self.dispatch(action, visible, Origin::Manual).await
+    }
+    async fn dispatch(
+        &self,
+        action: Action,
+        visible: impl Fn() -> bool,
+        origin: Origin<'_>,
+    ) -> Result<()> {
         let id = action.session;
         self.lock()?.check(&action)?;
         if action.kind == "setProxy" && action.mode.as_deref() == Some("local") {
@@ -283,8 +304,20 @@ impl Service {
             return Err("hidden");
         }
         let (writer, bytes, rx) = {
+            // Reserve only the command slot. The per-client pending request
+            // serializes replies without blocking tray exit or Stop listening.
+            let _slot = match origin {
+                Origin::Timer(_, gate) => Some(gate.acquire()?),
+                _ => None,
+            };
             let mut state = self.lock()?;
             state.check(&action)?;
+            // Stop can race with the refresh but cannot authorize a later batch.
+            match origin {
+                Origin::Timer(token, _) => state.scheduler.authorize(token, &action)?,
+                Origin::Review(proof) => state.scheduler.consume(proof, &action)?,
+                Origin::Manual => {}
+            }
             if action.kind == "disconnect" {
                 state.disconnect(id);
                 return Ok(());
@@ -373,6 +406,59 @@ pub(crate) async fn chrome_action(window: WebviewWindow, action: Action) -> Resu
     let gate = window.state::<crate::launch::batch::Gate>();
     let _running = gate.acquire()?;
     service.execute(action, || visible(&window)).await
+}
+#[tauri::command]
+pub(crate) async fn chrome_schedule_status(
+    window: WebviewWindow,
+    state: tauri::State<'_, Service>,
+) -> Result<Option<u32>> {
+    if !visible(&window) {
+        return Err("hidden");
+    }
+    Ok(state.lock()?.scheduler.token())
+}
+#[tauri::command]
+pub(crate) async fn chrome_schedule_preview(
+    window: WebviewWindow,
+    options: schedule::Options,
+    revision: u32,
+) -> Result<schedule::Preview> {
+    if !visible(&window) {
+        return Err("hidden");
+    }
+    let gate = window.state::<crate::launch::batch::Gate>();
+    let _running = gate.acquire()?;
+    let service = window.state::<Service>();
+    let mut state = service.lock()?;
+    state.preview(options, revision)
+}
+#[tauri::command]
+pub(crate) async fn chrome_schedule(window: WebviewWindow, change: schedule::Change) -> Result<()> {
+    if !visible(&window) {
+        return Err("hidden");
+    }
+    let service = window.state::<Service>();
+    if let schedule::Change::Stop { token } = change {
+        return service.lock()?.scheduler.stop(token);
+    }
+    let gate = window.state::<crate::launch::batch::Gate>();
+    let _running = gate.acquire()?;
+    if let schedule::Change::Submit { proof, action } = change {
+        if !matches!(action.kind.as_str(), "closeDuplicates" | "discardIdle") {
+            return Err("invalid");
+        }
+        return service
+            .dispatch(*action, || visible(&window), Origin::Review(proof))
+            .await;
+    }
+    let mut state = service.lock()?;
+    if let schedule::Change::Review { token, revision } = change {
+        return state.refresh_review(token, revision);
+    }
+    let (token, interval, cancel) = state.start(change)?;
+    let app = window.app_handle().clone();
+    tokio::spawn(schedule::run(app, token, interval, cancel));
+    Ok(())
 }
 #[tauri::command]
 pub(crate) async fn chrome_registration(window: WebviewWindow, install: bool) -> Result<()> {

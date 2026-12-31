@@ -203,7 +203,7 @@ pub(super) fn click(app: &AppHandle, id: &str) {
                 Err(_) => "保存的应用或组合已变化，请重新核对。".into(),
             };
             restore(&handle);
-            let _ = handle.emit_to(MAIN, "quick-result", message);
+            report_issue(&handle, &message);
         });
     });
 }

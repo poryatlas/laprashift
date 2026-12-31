@@ -1,4 +1,4 @@
-use super::Result;
+use super::{schedule, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -232,6 +232,121 @@ impl Profile {
             && self.tabs_enabled == next.tabs_enabled
             && (next.revision > self.revision || self == next)
     }
+    pub(super) fn can_schedule(&self, window_id: u32) -> bool {
+        self.tabs_enabled
+            && self.organizer.is_some()
+            && self.windows.iter().any(|w| w.id == window_id)
+    }
+    pub(super) fn scheduled_actions(&self, options: schedule::Options, now: u64) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if !self.can_schedule(options.window_id) {
+            return actions;
+        }
+        let Some(window) = self.windows.iter().find(|w| w.id == options.window_id) else {
+            return actions;
+        };
+        let mut action = Action::refresh(options.session, self.revision);
+        action.window_id = Some(window.id);
+        let eligible = |tab: &Tab| {
+            tab.can_discard
+                && !tab.active
+                && !tab.grouped
+                && !tab.pinned
+                && !tab.audible
+                && !tab.loading
+                && !tab.discarded
+                && !tab.host.is_empty()
+                && tab.protection.is_none()
+        };
+        let idle = |tab: &Tab, age: u64| {
+            tab.last_accessed
+                .is_some_and(|at| at > 0 && at <= now.saturating_sub(age))
+        };
+        // duplicateOf identifies a full-URL set within this window. Its lowest
+        // tab ID is just a label, never evidence of which page is newer.
+        if options.duplicates {
+            for leader in window.tabs.iter().filter(|t| t.duplicate_of == Some(t.id)) {
+                let members = window
+                    .tabs
+                    .iter()
+                    .filter(|t| t.duplicate_of == Some(leader.id));
+                let keeper = members.clone().find(|t| t.active).or_else(|| {
+                    if members.clone().any(|t| !idle(t, 0)) {
+                        return None;
+                    }
+                    members.clone().max_by_key(|t| t.last_accessed)
+                });
+                let Some(keeper) = keeper.filter(|t| !t.loading && !t.discarded) else {
+                    continue;
+                };
+                let copies: Vec<_> = members
+                    .filter(|tab| {
+                        tab.id != keeper.id
+                            && eligible(tab)
+                            && tab.can_close
+                            && idle(tab, schedule::DAY)
+                            && (keeper.active || tab.last_accessed < keeper.last_accessed)
+                    })
+                    .take(schedule::LIMIT)
+                    .map(|t| t.id)
+                    .collect();
+                if !copies.is_empty() {
+                    actions.push(Action {
+                        kind: "closeDuplicates".into(),
+                        tab_ids: copies,
+                        keep_tab_id: Some(keeper.id),
+                        ..action.clone()
+                    });
+                    break;
+                }
+            }
+        }
+        // Like the manual organizer, reserve all duplicate sets, including
+        // unselected copies and keepers, from both grouping and discarding.
+        let mut sites: HashMap<&str, Vec<u32>> = HashMap::new();
+        let mut idle_ids = Vec::new();
+        let mut host = None;
+        for tab in window
+            .tabs
+            .iter()
+            .filter(|t| eligible(t) && t.duplicate_of.is_none())
+        {
+            if options
+                .idle_minutes
+                .is_some_and(|minutes| idle(tab, u64::from(minutes) * 60_000))
+            {
+                if idle_ids.len() < schedule::LIMIT {
+                    idle_ids.push(tab.id);
+                }
+            } else if options.group {
+                let ids = sites.entry(&tab.host).or_default();
+                ids.push(tab.id);
+                if ids.len() == 2 && host.is_none() {
+                    host = Some(&tab.host);
+                }
+            }
+        }
+        if !idle_ids.is_empty() {
+            actions.push(Action {
+                kind: "discardIdle".into(),
+                idle_minutes: options.idle_minutes,
+                tab_ids: idle_ids,
+                ..action.clone()
+            });
+        }
+        if let Some(host) = host {
+            action.kind = "classifyTabs".into();
+            action.tab_ids = sites.remove(host.as_str()).unwrap_or_default();
+            action.tab_ids.truncate(schedule::LIMIT);
+            action.name = Some(if host.len() <= 24 {
+                host.clone()
+            } else {
+                format!("{}…", &host[..23])
+            });
+            actions.push(action);
+        }
+        actions
+    }
 }
 
 #[derive(Deserialize)]
@@ -247,14 +362,14 @@ pub(super) enum Message {
         error: Option<String>,
     },
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Action {
     #[serde(skip_serializing)]
     pub(super) session: u32,
     pub(super) revision: u32,
     pub(super) kind: String,
-    window_id: Option<u32>,
+    pub(super) window_id: Option<u32>,
     target_window_id: Option<u32>,
     #[serde(default)]
     tab_ids: Vec<u32>,
@@ -265,7 +380,39 @@ pub(crate) struct Action {
     pub(super) mode: Option<String>,
     pub(super) port: Option<u16>,
 }
+pub(super) fn idle_threshold(minutes: u32) -> bool {
+    matches!(minutes, 30 | 60 | 120 | 360 | 720 | 1440 | 4320 | 10080)
+}
 impl Action {
+    pub(super) fn refresh(session: u32, revision: u32) -> Self {
+        Self {
+            session,
+            revision,
+            kind: "refresh".into(),
+            window_id: None,
+            target_window_id: None,
+            tab_ids: Vec::new(),
+            name: None,
+            keep_tab_id: None,
+            idle_minutes: None,
+            entry_id: None,
+            mode: None,
+            port: None,
+        }
+    }
+    pub(super) fn count(&self) -> usize {
+        self.tab_ids.len()
+    }
+    pub(super) fn contains(&self, action: &Self) -> bool {
+        self.session == action.session
+            && self.revision == action.revision
+            && self.window_id == action.window_id
+            && self.kind == action.kind
+            && self.keep_tab_id == action.keep_tab_id
+            && self.idle_minutes == action.idle_minutes
+            && !action.tab_ids.is_empty()
+            && action.tab_ids.iter().all(|id| self.tab_ids.contains(id))
+    }
     pub(super) fn validate(&self, p: &Profile) -> Result<()> {
         if self.tab_ids.len() > 50 || self.name.as_ref().is_some_and(|n| !label(n)) {
             return Err("invalid");
@@ -324,7 +471,7 @@ impl Action {
             return Err("invalid");
         }
         let oldest = if let Some(minutes) = self.idle_minutes {
-            if !matches!(minutes, 30 | 60 | 120 | 360 | 720 | 1440 | 4320 | 10080) {
+            if !idle_threshold(minutes) {
                 return Err("invalid");
             }
             let now = SystemTime::now()

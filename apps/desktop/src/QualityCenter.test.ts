@@ -38,6 +38,7 @@ beforeEach(() => {
   clear.mockReset().mockResolvedValue({ revision: 7, current: null })
   sample.mockReset()
   mockIPC((name, args) => {
+    if (name === 'chrome_schedule_status') return null
     if (name === 'read_preferences') return preferences()
     if (name === 'quality_status') return status()
     if (name === 'traffic_status') return { revision: 0, running: false, stopping: false }

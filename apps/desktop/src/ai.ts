@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { ref, watch, type Ref } from 'vue'
 
 export type AiSource = 'pi' | 'custom'
 export interface AiConfig {
@@ -8,9 +9,18 @@ export interface AiConfig {
   api: 'chat' | 'responses'
   model: string
   auth: 'bearer' | 'none' | 'pi'
+  proxyPort?: number | null
 }
 export interface AiChoice extends AiConfig { preferred?: boolean }
-export interface AiStatus { revision: number; current: AiConfig | null; previous: AiConfig | null; savedBases: string[]; cleanupFailed?: boolean }
+export interface AiStatus {
+  revision: number
+  current: AiConfig | null
+  previous: AiConfig | null
+  connection?: AiConfig | null
+  // Address associations only. Reading settings does not open the Windows vault.
+  savedBases: string[]
+  cleanupFailed?: boolean
+}
 export interface PiInfo {
   source: 'saved' | 'env' | 'portable' | 'node' | 'path' | 'missing'
   path: string | null
@@ -39,22 +49,24 @@ export interface AiAnalysis { observations: string[]; uncertainties: string[]; s
 
 export const piVersions = '0.78.1 起的 0.x 正式版和 1.12.0'
 const errors: Record<string, string> = {
-  invalid: '请核对服务地址、接口、模型和输入范围。',
-  auth: '授权失败。请核对本服务的密钥及模型权限。',
-  missing_key: '此地址没有已保存的密钥，请填写密钥或选择无需认证。',
-  vault: '无法使用 Windows 凭据管理器。请检查授权后重试。',
+  invalid: '请求配置或输入无效。请核对基础地址、接口类型、模型 ID 和输入范围。',
+  auth: '授权失败（HTTP 401 或 403）。请核对此地址的认证方式、密钥和模型权限。',
+  missing_key: 'Windows 凭据管理器中未找到此地址的密钥。请在「AI 服务设置」重新填写并保存密钥，或移除关联。',
+  vault: '暂时无法使用 Windows 凭据管理器。请检查当前 Windows 账户的访问权限后重试。',
+  rollback_failed: '设置保存失败，原选择未变。Windows 未能清理新凭据。请先核对密钥是否仍在使用，必要时先轮换，再到服务端撤销不再使用的密钥。',
   storage: '本机设置不可用，请检查配置和目录权限。',
   pi_missing: '未找到可用的 Pi CLI。请检查安装路径或选择本机的 pi.exe。',
-  pi_auth: 'Pi 未获得模型服务授权。请在 Pi 中检查此提供方的登录状态、密钥和模型权限，再重新测试。',
+  pi_auth: 'Pi 授权失败（如 HTTP 401、403）。请在 Pi 中检查该提供方的登录、密钥和模型权限。更新授权后重新读取模型，再测试连接。也可手动选择其他提供方。',
   pi_version: `Pi 版本不兼容。支持 ${piVersions}。`,
   pi_empty: 'Pi 没有可用的兼容模型。请检查提供方的授权、服务地址和接口类型。',
   pi: 'Pi CLI 运行异常。请检查 Pi 能否正常启动、配置是否有效。',
-  rate: '服务限流或额度不足，请稍后手动重试。',
-  timeout: '等待响应超时，已停止等待。服务端可能已收到请求。',
-  network: '无法连接所选服务，请检查网络和证书。',
-  not_found: '找不到接口或模型。请核对 Base URL、接口类型和模型 ID。',
-  server: '模型服务暂不可用。',
-  protocol: '服务返回的内容不符合约定，无法核验。',
+  rate: '服务限流或额度不足（如 HTTP 429）。请核对账号额度和频率限制，稍后手动重试。',
+  timeout: '等待响应超时。请检查网络和服务状态。服务端可能已收到请求，重试可能重复计费。',
+  network: '无法连接所选服务。请检查接收地址、网络、DNS 和证书。本机服务请确认端口已开启。',
+  proxy: '无法通过本机代理连接。请检查代理服务是否已启动，端口是否支持 HTTP 或 mixed。不会回退到直连。',
+  not_found: '找不到接口或模型（如 HTTP 404）。请核对 Base URL、接口类型和模型 ID，或刷新模型列表。',
+  server: '模型服务暂不可用。请查看提供方的服务状态，稍后手动重试。',
+  protocol: '返回内容不符合约定，无法核验。请核对接口类型和模型的输出格式。',
   stale: '全局模型或服务配置已变化，请重新核对。',
   hidden: '窗口已收起，请重新核对数据。',
   busy: '另一个 AI 请求尚未结束。',
@@ -63,6 +75,35 @@ const errors: Record<string, string> = {
 export function aiError(error: unknown) {
   return typeof error === 'string' && Object.hasOwn(errors, error) ? errors[error] : 'AI 请求失败，请核对配置。'
 }
+
+export function aiRoute(config: AiConfig) {
+  if (config.source === 'pi') return '由 Pi 管理网络'
+  return config.proxyPort == null ? '直连' : `本机代理 127.0.0.1:${config.proxyPort}`
+}
+
+export function aiDuration(ms: number) {
+  return ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(2)} 秒`
+}
+
+// Time only explicit requests, including CLI startup. Dispose the interval on
+// cancellation and unmount as well as normal completion.
+export function useAiElapsed(running: Readonly<Ref<boolean>>) {
+  const elapsed = ref('')
+  watch(running, (active, _, cleanup) => {
+    if (!active) return
+    const start = performance.now()
+    elapsed.value = '0 秒'
+    const timer = window.setInterval(() => {
+      elapsed.value = `${Math.floor((performance.now() - start) / 1000)} 秒`
+    }, 1000)
+    cleanup(() => {
+      window.clearInterval(timer)
+      elapsed.value = aiDuration(Math.round(performance.now() - start))
+    })
+  }, { flush: 'sync' })
+  return elapsed
+}
+
 export const readAi = () => invoke<AiStatus>('ai_status')
 export const readPiInfo = (probe: boolean) => invoke<PiInfo>('ai_pi_info', { probe })
 export const pickPi = (revision: number, reset: boolean) =>
@@ -71,6 +112,8 @@ export const aiChoices = (source: 'pi') => run(job =>
   invoke<AiChoice[]>('ai_choices', { source, ticket: job.ticket }))
 export const saveAi = (revision: number, config: AiConfig | null, key: string) =>
   invoke<AiStatus>('ai_save', { revision, config, key })
+export const saveAiConnection = (revision: number, config: AiConfig, key: string) =>
+  invoke<AiStatus>('ai_save_connection', { revision, config, key })
 export const forgetAi = (revision: number, baseUrl: string) =>
   invoke<AiStatus>('ai_forget', { revision, baseUrl })
 
@@ -168,16 +211,22 @@ export function testModel(config: AiConfig, key: string, all: boolean) {
           kind === 'connection' ? 'ping' : kind === 'tabs' ? examples : { startGB: 3.2, endGB: 4.6, cpuPercent: null })
         received = true
         if (kind === 'connection' && answer !== 'OK') throw 'protocol'
-        if (kind === 'tabs' && !groups(answer, 3).length) throw 'protocol'
+        if (kind === 'tabs') {
+          // Only the two API pages belong together. The weather page is unrelated.
+          const result = groups(answer, examples.length)
+          const ids = result[0]?.ids
+          if (result.length !== 1 || ids?.length !== 2 || !ids.includes(1) || !ids.includes(2)) throw 'protocol'
+        }
         if (kind === 'monitor') {
           const sample = json(answer)
           if (Object.keys(sample).length !== 3 || typeof sample.deltaGB !== 'number' ||
-            Math.abs(sample.deltaGB - 1.4) > 0.00001 || sample.cpuPercent !== null || sample.cause !== null) throw 'protocol'
+            Math.abs(sample.deltaGB - 1.4) > 4 * Number.EPSILON || sample.cpuPercent !== null || sample.cause !== null) throw 'protocol'
         }
         results.push({ kind, status: 'passed', ms: elapsed() })
       } catch (reason) {
         if (job.cancelled || reason === 'cancelled') throw 'cancelled'
-        if (reason === 'stale') throw reason
+        // Local configuration and credential failures require action in settings.
+        if (reason === 'stale' || reason === 'missing_key' || reason === 'vault') throw reason
         results.push({ kind, status: 'failed', ms: elapsed(), reason: aiError(reason) })
         stop = !received || kind === 'connection'
       }

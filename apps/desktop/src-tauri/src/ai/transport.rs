@@ -1,4 +1,4 @@
-//! One direct, synchronous request to the selected OpenAI-compatible service.
+//! One synchronous request, direct or via a selected loopback HTTP proxy.
 use serde_json::Value;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -22,12 +22,16 @@ struct Endpoint<'a> {
 }
 
 pub(super) fn validate_base(base: &str) -> Result<(), &'static str> {
-    endpoint(base).map(|_| ())
+    validate_proxy(base, None)
+}
+
+pub(super) fn validate_proxy(base: &str, proxy_port: Option<u16>) -> Result<(), &'static str> {
+    endpoint(base, proxy_port).map(|_| ())
 }
 
 // Accept a restricted, canonical spelling so the reviewed address and the
 // host, port and path used by WinHTTP cannot differ through URL normalization.
-fn endpoint(base: &str) -> Result<Endpoint<'_>, &'static str> {
+fn endpoint(base: &str, proxy_port: Option<u16>) -> Result<Endpoint<'_>, &'static str> {
     if base.len() > 512 {
         return Err(INVALID);
     }
@@ -49,6 +53,16 @@ fn endpoint(base: &str) -> Result<Endpoint<'_>, &'static str> {
         "http" if matches!(host, "127.0.0.1" | "localhost") => "127.0.0.1",
         _ => return Err(INVALID),
     };
+    if let Some(port) = proxy_port {
+        if port == 0
+            || scheme != "https"
+            || host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err(INVALID);
+        }
+    }
     for segment in path.split('/').skip(1) {
         if matches!(segment, "" | "." | "..")
             || !segment
@@ -119,7 +133,19 @@ impl Drop for Handle {
 }
 
 fn last_error() -> &'static str {
+    request_error(false)
+}
+
+fn request_error(via_proxy: bool) -> &'static str {
     match unsafe { GetLastError() } {
+        ERROR_WINHTTP_CANNOT_CONNECT
+        | ERROR_WINHTTP_CONNECTION_ERROR
+        | ERROR_WINHTTP_LOGIN_FAILURE
+        | ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+            if via_proxy =>
+        {
+            "proxy"
+        }
         ERROR_WINHTTP_TIMEOUT => "timeout",
         ERROR_WINHTTP_HEADER_SIZE_OVERFLOW | ERROR_WINHTTP_INVALID_SERVER_RESPONSE => "protocol",
         _ => "network",
@@ -135,9 +161,10 @@ pub(super) fn request(
     api: &str,
     key: Option<&str>,
     payload: Option<&Value>,
+    proxy_port: Option<u16>,
     active: impl Fn() -> bool,
 ) -> Result<Value, &'static str> {
-    let target = endpoint(base)?;
+    let target = endpoint(base, proxy_port)?;
     let (method, suffix) = match (api, payload) {
         ("models", None) => (w!("GET"), "/models"),
         ("chat", Some(_)) => (w!("POST"), "/chat/completions"),
@@ -172,6 +199,16 @@ pub(super) fn request(
             Ok(())
         }
     };
+    // A synchronous call may fail after cancellation. Capture GetLastError
+    // before invoking the callback, but discard late failures as well as data.
+    let finish_io = |ok, via_proxy| {
+        let result = if ok == 0 {
+            Err(request_error(via_proxy))
+        } else {
+            Ok(())
+        };
+        check().and(result)
+    };
     check()?;
     let host = wide(target.host);
     let path = wide(&format!("{}{suffix}", target.path));
@@ -188,16 +225,18 @@ pub(super) fn request(
         body.as_ptr().cast()
     };
 
+    // A single named proxy, no bypass list or direct fallback. Keep the
+    // original HTTPS host as the CONNECT target and TLS certificate name.
+    let proxy = proxy_port.map(|port| wide(&format!("127.0.0.1:{port}")));
+    let (access, proxy_name) = match &proxy {
+        Some(name) => (WINHTTP_ACCESS_TYPE_NAMED_PROXY, name.as_ptr()),
+        None => (WINHTTP_ACCESS_TYPE_NO_PROXY, null()),
+    };
+
     // Synchronous WinHTTP borrows all buffers until the call returns. Keep
     // the body alive through ReceiveResponse and close child handles first.
     unsafe {
-        let session = Handle::new(WinHttpOpen(
-            null(),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
+        let session = Handle::new(WinHttpOpen(null(), access, proxy_name, null(), 0))?;
         if WinHttpSetTimeouts(session.0, 3_000, 5_000, 5_000, 30_000) == 0 {
             return Err(last_error());
         }
@@ -232,38 +271,36 @@ pub(super) fn request(
             WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
         )?;
         check()?;
-        if WinHttpSendRequest(
-            request.0,
-            headers.as_ptr(),
-            (headers.len() - 1) as u32,
-            data,
-            len,
-            len,
-            0,
-        ) == 0
-        {
-            return Err(last_error());
-        }
-        check()?;
-        if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
-            return Err(last_error());
-        }
-        check()?;
-        check_status(&request)?;
+        finish_io(
+            WinHttpSendRequest(
+                request.0,
+                headers.as_ptr(),
+                (headers.len() - 1) as u32,
+                data,
+                len,
+                len,
+                0,
+            ),
+            proxy.is_some(),
+        )?;
+        finish_io(
+            WinHttpReceiveResponse(request.0, null_mut()),
+            proxy.is_some(),
+        )?;
+        check_status(&request, proxy.is_some())?;
         let mut bytes = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
             let mut read = 0;
-            if WinHttpReadData(
-                request.0,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &mut read,
-            ) == 0
-            {
-                return Err(last_error());
-            }
-            check()?;
+            finish_io(
+                WinHttpReadData(
+                    request.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut read,
+                ),
+                false,
+            )?;
             if read == 0 {
                 return serde_json::from_slice(&bytes).map_err(|_| "protocol");
             }
@@ -275,7 +312,7 @@ pub(super) fn request(
     }
 }
 
-fn check_status(request: &Handle) -> Result<(), &'static str> {
+fn check_status(request: &Handle, via_proxy: bool) -> Result<(), &'static str> {
     let mut code = 0u32;
     let mut len = size_of::<u32>() as u32;
     unsafe {
@@ -295,6 +332,7 @@ fn check_status(request: &Handle) -> Result<(), &'static str> {
         200..=299 => Ok(()),
         401 | 403 => Err("auth"),
         404 => Err("not_found"),
+        407 if via_proxy => Err("proxy"),
         408 | 504 => Err("timeout"),
         429 => Err("rate"),
         500..=599 => Err("server"),

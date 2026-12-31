@@ -22,12 +22,15 @@ fn chrome_commands_are_enabled_for_the_main_window() {
         "registration",
         "link",
         "action",
+        "schedule",
+        "schedule-preview",
+        "schedule-status",
     ] {
         assert!(allowed.contains(&json!(format!("allow-chrome-{command}"))));
     }
 }
 
-fn fixture(n: u32) -> Value {
+pub(super) fn fixture(n: u32) -> Value {
     json!({"type":"snapshot","profile":{
         "id":format!("00000000-0000-4000-8000-{n:012}"),"alias":format!("QA {n}"),
         "revision":1,"tabsEnabled":true,
@@ -358,24 +361,24 @@ fn tab_scope_and_proxy_ownership_are_checked_before_dispatch() {
         );
     }
 }
-async fn send(pipe: &mut NamedPipeClient, msg: &Value) {
+pub(super) async fn send(pipe: &mut NamedPipeClient, msg: &Value) {
     write_frame(pipe, msg.to_string().as_bytes()).await.unwrap();
 }
-async fn read(pipe: &mut NamedPipeClient) -> Value {
+pub(super) async fn read(pipe: &mut NamedPipeClient) -> Value {
     let bytes = timeout(Duration::from_secs(3), read_frame(pipe))
         .await
         .unwrap()
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
-async fn attach(name: &str, n: u32) -> (NamedPipeClient, u32) {
+pub(super) async fn attach(name: &str, n: u32) -> (NamedPipeClient, u32) {
     let mut pipe = ClientOptions::new().open(name).unwrap();
     send(&mut pipe, &fixture(n)).await;
     let msg = read(&mut pipe).await;
     assert_eq!(msg["type"], "ready");
     (pipe, msg["session"].as_u64().unwrap() as u32)
 }
-fn run(future: impl std::future::Future<Output = ()>) {
+pub(super) fn run(future: impl std::future::Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

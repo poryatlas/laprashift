@@ -35,7 +35,7 @@ const history = { running: false, failed: false, points: [
 const sampleTarget = vi.fn()
 enableAutoUnmount(afterEach)
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
   vi.setSystemTime(at)
   vi.spyOn(ai, 'readAi').mockResolvedValue(status)
   vi.spyOn(ai, 'analyzeAi').mockResolvedValue(response)
@@ -62,6 +62,7 @@ it('freezes the displayed application snapshot and sends only numeric data after
   await panel.get('.ai-analysis').trigger('click')
   await flushPromises()
   expect(panel.get('.recipient').text()).toContain('https://model.example')
+  expect(panel.get('.recipient').text()).toContain('直连')
   expect(panel.get('.ai-task').text()).toContain('私人应用')
   expect(panel.get('.ai-task').text()).toContain('原始日志')
   await vi.advanceTimersByTimeAsync(2000)
@@ -86,6 +87,22 @@ it('freezes the displayed application snapshot and sends only numeric data after
   expect(ai.cancelAi).not.toHaveBeenCalled()
 })
 
+it('reviews the active route when a different connection has been saved', async () => {
+  const active = { ...status, current: { ...status.current!, proxyPort: 10808 }, connection: { ...status.current!, proxyPort: 7890 } }
+  vi.mocked(ai.readAi).mockResolvedValueOnce(active)
+  const panel = mount(LiveMonitor, { props: { target, visible: true } })
+  await flushPromises()
+  await panel.get('.ai-analysis').trigger('click')
+  await flushPromises()
+  expect(panel.get('.recipient').text()).toContain('127.0.0.1:10808')
+  expect(panel.get('.recipient').text()).toContain('不会回退到直连')
+  expect(panel.get('.recipient').text()).not.toContain('7890')
+  expect(ai.analyzeAi).not.toHaveBeenCalled()
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(ai.analyzeAi).toHaveBeenCalledExactlyOnceWith(active, expect.any(Object))
+})
+
 it('preserves unknown Chrome memory and CPU and explains the Pi CLI metadata', async () => {
   const pi: ai.AiStatus = { ...status, current: { ...status.current!, source: 'pi', auth: 'pi' } }
   vi.mocked(ai.readAi).mockResolvedValue(pi)
@@ -102,6 +119,35 @@ it('preserves unknown Chrome memory and CPU and explains the Pi CLI metadata', a
     scope: 'chrome', minutes: null, startMiB: null, endMiB: null, peakMiB: null,
     processes: 2, cpuPercent: null, samples: 1, missing: 1,
   })
+})
+
+it('times only the confirmed request and resets the clock on manual review after a Pi rejection', async () => {
+  vi.mocked(ai.readAi).mockResolvedValueOnce({ ...status, current: { ...status.current!, source: 'pi', auth: 'pi' } })
+  let reject!: (error: string) => void
+  vi.mocked(ai.analyzeAi).mockReturnValueOnce(new Promise((_, no) => { reject = no }))
+  const panel = mount(LiveMonitor, { props: { target, visible: true } })
+  await flushPromises()
+  await panel.get('.ai-analysis').trigger('click')
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(1500)
+  expect(panel.find('.ai-task .duration').exists()).toBe(false)
+  await panel.get('.ai-confirm').trigger('click')
+  await vi.advanceTimersByTimeAsync(2230)
+  expect(panel.get('.ai-task .duration').text()).toContain('已等待 2 秒')
+  reject('pi_auth')
+  await flushPromises()
+  expect(panel.get('.ai-task [role=alert]').text()).toContain('Pi 授权失败')
+  expect(panel.get('.ai-task .duration').text()).toContain('本次用时 2.23 秒')
+  expect(panel.find('.ai-confirm').exists()).toBe(false)
+  expect(panel.find('.ai-result').exists()).toBe(false)
+  await panel.get('.ai-task button:not(.ai-settings)').trigger('click')
+  await flushPromises()
+  expect(panel.find('.ai-task .duration').exists()).toBe(false)
+  expect(ai.analyzeAi).toHaveBeenCalledTimes(1)
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(panel.find('.ai-result').exists()).toBe(true)
+  expect(panel.get('.ai-task .duration').text()).toContain('本次用时 0 毫秒')
 })
 
 it('keeps partial Chrome readings on the chart and excludes them from the AI snapshot and CPU baseline', async () => {
@@ -195,6 +241,31 @@ it('blocks analysis when the configured bearer key has been removed', async () =
   await panel.get('.ai-settings').trigger('click')
   expect(panel.emitted('ai')).toHaveLength(1)
   expect(ai.analyzeAi).not.toHaveBeenCalled()
+})
+
+it.each([['missing_key', '重新填写'], ['vault', '重试']])('guides recovery after %s without resending the analysis', async (code, advice) => {
+  const current = { ...status.current!, auth: 'bearer' } as const
+  vi.mocked(ai.readAi).mockResolvedValue({ ...status, current, savedBases: [current.baseUrl] })
+  vi.mocked(ai.analyzeAi).mockRejectedValueOnce(code)
+  const panel = mount(LiveMonitor, { props: { target, visible: true } })
+  await flushPromises()
+  await panel.get('.ai-analysis').trigger('click')
+  await flushPromises()
+  expect(ai.analyzeAi).not.toHaveBeenCalled()
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(panel.get('.ai-task [role=alert]').text()).toContain(advice)
+  expect(panel.find('.ai-confirm').exists()).toBe(false)
+  expect(panel.find('.ai-result').exists()).toBe(false)
+  if (code === 'missing_key') {
+    await panel.get('.ai-settings').trigger('click')
+    expect(panel.emitted('ai')).toHaveLength(1)
+  } else {
+    await panel.get('.ai-task button:not(.ai-settings)').trigger('click')
+    await flushPromises()
+    expect(panel.get<HTMLButtonElement>('.ai-confirm').element.disabled).toBe(false)
+  }
+  expect(ai.analyzeAi).toHaveBeenCalledTimes(1)
 })
 
 it('keeps rules-only mode local and links to the single global settings page', async () => {

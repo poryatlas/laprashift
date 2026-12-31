@@ -47,6 +47,7 @@ beforeEach(() => {
   watchNode.mockReset()
   unexpected.mockReset()
   mockIPC((name, args) => {
+    if (name === 'chrome_schedule_status') return null
     if (name === 'read_preferences') return prefs
     if (name === 'quality_status') return { revision: 0, current: null }
     if (name === 'traffic_status') return status()

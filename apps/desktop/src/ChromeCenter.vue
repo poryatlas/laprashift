@@ -1,27 +1,29 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
-  Activity, AppWindow, ArrowUpRight, CircleAlert, FolderPlus, Layers, Link2, Plus, RefreshCw, Search, Unplug,
+  Activity, AppWindow, ArrowUpRight, CircleAlert, Clock3, FolderPlus, Layers, Link2, Plus, RefreshCw, Search, Unplug,
 } from '@lucide/vue'
 import ChromeMemory from './ChromeMemory.vue'
 import ChromeOrganizer from './ChromeOrganizer.vue'
 import ChromeRecords from './ChromeRecords.vue'
+import ChromeSchedule from './ChromeSchedule.vue'
 import AiTabs from './AiTabs.vue'
 import {
   completed, groupable, proxyName, tabState, useChrome, validGroup,
   type ChromeAction, type ChromeCommand, type ChromeTab, type ChromeWindow, type OrganizerCommand, type Profile,
-  type ProtectionRule, type ProxyChoice, type RecordCommand,
+  type ProtectionRule, type ProxyChoice, type RecordCommand, type ScheduleAction, type ScheduleChange,
 } from './chrome'
 import { canProtect, entryKinds, entryResults, recentHistory, recordTime, ruleLimit, ruleMatches } from './chromeOrganizer'
 import { parsePort, type Endpoint } from './preferences'
 
 const props = defineProps<{ visible: boolean, endpoints: Endpoint[] }>()
-const emit = defineEmits<{ busy: [value: boolean], ai: [] }>()
+const emit = defineEmits<{ busy: [value: boolean], ai: [], schedule: [token: number | null] }>()
 const { status, busy, readError, error, notice, run } = useChrome(() => props.visible, value => emit('busy', value))
 
 const sections = [
   { key: 'windows', title: '窗口与代理', icon: AppWindow },
   { key: 'tabs', title: '分类与标签', icon: Layers },
+  { key: 'schedule', title: '定时整理', icon: Clock3 },
   { key: 'memory', title: '资源监控', icon: Activity },
   { key: 'connect', title: '连接与权限', icon: Link2 },
 ] as const
@@ -44,6 +46,52 @@ const session = ref<number>()
 const profile = computed(() => profiles.value.find(item => item.session === session.value))
 const windowId = ref<number>()
 const current = computed(() => profile.value?.windows.find(win => win.id === windowId.value))
+const schedule = computed(() => status.value?.schedule)
+const owner = computed(() => profiles.value.find(item => item.session === schedule.value?.options.session))
+const inScope = computed(() => !!schedule.value && session.value === schedule.value.options.session
+  && windowId.value === schedule.value.options.windowId)
+function showSchedule() {
+  if (!schedule.value || !owner.value || busy.value) return
+  session.value = owner.value.session
+  windowId.value = schedule.value.options.windowId
+  page.value = 'schedule'
+}
+function changeSchedule(change: ScheduleChange) {
+  if (busy.value || !props.visible) return
+  resetSelection()
+  const messages = {
+    start: '已开启本次连接的定时整理。',
+    review: '已根据最新快照重新核对清单，未执行任何标签操作。',
+    stop: '已停止定时整理。已发出的操作仍可能完成。',
+  }
+  void run('chrome_schedule', { change }, messages[change.kind])
+}
+interface ScheduleProof { token: number, lastAt: number | null, reviewAt: number }
+function canSubmitScheduled(command: ChromeAction | ScheduleAction, proof: ScheduleProof) {
+  const plan = schedule.value
+  if (!inScope.value || !plan || plan.running || !plan.nextAt || plan.token !== proof.token
+    || plan.lastAt !== proof.lastAt || plan.reviewAt !== proof.reviewAt || page.value !== 'schedule'
+    || !profile.value?.tabsEnabled || command.revision !== profile.value.revision
+    || (command.kind !== 'discardIdle' && command.kind !== 'closeDuplicates')) return false
+  return command.tabIds.length > 0 && plan.review.some(item => item.windowId === command.windowId
+    && item.revision === command.revision && command.tabIds.every(id => item.tabIds.includes(id))
+    && ((item.kind === 'closeDuplicates' && command.kind === item.kind && item.keepTabId === command.keepTabId)
+      || (item.kind === 'discardIdle' && command.kind === item.kind && item.idleMinutes === command.idleMinutes)))
+}
+function reviewScheduled(command: ScheduleAction) {
+  if (!schedule.value?.reviewAt || command.kind === 'classifyTabs') return
+  const { token, lastAt, reviewAt } = schedule.value
+  const proof = { token, lastAt, reviewAt }
+  if (!canSubmitScheduled(command, proof)) return
+  const { tabIds, windowId } = command
+  if (command.kind === 'closeDuplicates') {
+    review({ kind: command.kind, windowId, tabIds, keepTabId: command.keepTabId },
+      '确认关闭重复页', '关闭选中的 ' + tabIds.length + ' 个重复页？', Infinity, proof)
+  } else {
+    review({ kind: command.kind, windowId, tabIds, idleMinutes: command.idleMinutes },
+      '确认休眠', '休眠 ' + tabIds.length + ' 个闲置至少 ' + command.idleMinutes + ' 分钟的标签页？', Infinity, proof)
+  }
+}
 const attempts = ref<{ session: number, id: string }[]>([])
 const attempted = computed(() => new Set(attempts.value.filter(item => item.session === session.value).map(item => item.id)))
 const allWindows = computed(() => profiles.value.flatMap(item => item.windows))
@@ -52,6 +100,18 @@ const tabScope = computed(() => authorized.value.map(item => item.session).sort(
 const allTabs = computed(() => authorized.value.length
   ? authorized.value.flatMap(item => item.windows.flatMap(win => win.tabs)) : undefined)
 
+function normalize(text: string) {
+  return text.normalize('NFKC').trim().toLowerCase()
+}
+const profileSearch = ref('')
+const visibleProfiles = computed(() => {
+  const query = normalize(profileSearch.value)
+  return profiles.value.filter(item => normalize(item.alias).includes(query))
+})
+function profileCounts(item: Profile) {
+  const pages = item.tabsEnabled ? item.windows.reduce((sum, win) => sum + win.tabs.length, 0) + ' 页' : '未授权标签管理'
+  return item.windows.length + ' 窗 · ' + pages
+}
 const windowNames = computed(() => new Map(profile.value?.windows.map((win, index) => [win.id, '窗口 ' + (index + 1)])))
 function windowName(win: ChromeWindow) {
   return windowNames.value.get(win.id)
@@ -59,23 +119,40 @@ function windowName(win: ChromeWindow) {
 function windowTitle(win: ChromeWindow) {
   return profile.value?.tabsEnabled ? win.tabs.find(tab => tab.active)?.title || '' : ''
 }
+// Only remember a window while its original connection and the panel are live.
+const lastWindow = new Map<number, number>()
 function chooseProfile(item: Profile) {
+  profileSearch.value = ''
   session.value = item.session
-  windowId.value = (item.windows.find(win => win.focused) ?? item.windows[0])?.id
+  windowId.value = lastWindow.get(item.session) ?? (item.windows.find(win => win.focused) ?? item.windows[0])?.id
 }
 watch(status, next => {
+  if (next) emit('schedule', next.schedule?.token ?? null)
+  for (const [id, win] of lastWindow) {
+    if (!next?.profiles.find(item => item.session === id)?.windows.some(item => item.id === win)) lastWindow.delete(id)
+  }
+  if (!profile.value || profiles.value.length < 2) profileSearch.value = ''
   // A timed-out restoration may have succeeded even if the latest snapshot is stale.
   if (next && attempts.value.length) {
     attempts.value = attempts.value.filter(attempt => next.profiles.find(item => item.session === attempt.session)
       ?.organizer?.history.some(entry => entry.id === attempt.id && entry.expiresAt))
   }
-  if (!next?.profiles.length) {
-    session.value = windowId.value = undefined
-  } else if (session.value === undefined) {
+  // Default only on the first selection. A missing snapshot must never redirect
+  // the next action to the first profile in a refreshed list.
+  if (session.value === undefined && next?.profiles.length) {
     chooseProfile(next.profiles[0])
-  } else if (profile.value && !current.value) {
+  } else if (!profile.value) {
+    windowId.value = undefined
+    portText.value = ''
+    mode.value = 'local'
+  } else if (!current.value) {
     chooseProfile(profile.value)
   }
+})
+watch(schedule, () => {
+  const draft = pending.value
+  if (draft?.proof && !canSubmitScheduled(draft.action, draft.proof)) expireReview()
+  if (inScope.value && schedule.value?.options.group) organizing.value = false
 })
 
 const control = {
@@ -110,6 +187,7 @@ function previewProxy() {
 }
 
 const search = ref('')
+const windowSearch = ref('')
 const filter = ref('all')
 const organizing = ref(false)
 const smart = ref(false)
@@ -118,18 +196,41 @@ const selectedIds = computed(() => new Set(selected.value))
 const expanded = ref<number>()
 const moveTo = ref<number>()
 const groupName = ref('')
+function includesTerms(tab: ChromeTab, terms: string[]) {
+  const text = normalize(tab.title + ' ' + tab.host)
+  return terms.every(term => text.includes(term))
+}
+const windows = computed(() => {
+  const query = profile.value?.tabsEnabled && normalize(windowSearch.value)
+  const terms = query ? query.split(/\s+/) : []
+  return profile.value?.windows.flatMap(win => {
+    const hits = terms.length ? win.tabs.filter(tab => includesTerms(tab, terms)) : undefined
+    return hits?.length === 0 ? [] : [{ win, hits }]
+  }) ?? []
+})
+function viewTabs(win: ChromeWindow) {
+  if (busy.value || pending.value || page.value !== 'windows' || !profile.value?.tabsEnabled || !profile.value.windows.includes(win)) return
+  windowId.value = win.id
+  page.value = 'tabs'
+  search.value = windowSearch.value
+}
+function clearFilters() {
+  search.value = ''
+  filter.value = 'all'
+}
 const matches = computed(() => {
-  const query = search.value.normalize('NFKC').trim().toLowerCase()
+  const query = normalize(search.value)
   if (!query && filter.value === 'all') return current.value?.tabs ?? []
   const terms = query.split(/\s+/)
   return current.value?.tabs.filter(tab => {
     if (filter.value === 'eligible' && !groupable(tab)) return false
+    if (filter.value === 'protected' && !tab.protection) return false
     if (filter.value === 'grouped' && !tab.grouped) return false
     if (filter.value === 'discarded' && !tab.discarded) return false
-    if (filter.value === 'protected' && !tab.protection) return false
-    if (!query) return true
-    const text = (tab.title + ' ' + tab.host).normalize('NFKC').toLowerCase()
-    return terms.every(term => text.includes(term))
+    if (filter.value === 'pinned' && !tab.pinned) return false
+    if (filter.value === 'audible' && !tab.audible) return false
+    if (filter.value === 'active' && !tab.active) return false
+    return !query || includesTerms(tab, terms)
   }) ?? []
 })
 const eligible = computed(() => matches.value.filter(groupable))
@@ -207,7 +308,11 @@ function reviewSuggestion(command: OrganizerCommand) {
     review(command, '确认休眠', '休眠 ' + count + ' 个闲置至少 ' + command.idleMinutes + ' 分钟的标签页？')
   }
 }
-const pending = shallowRef<{ action: ChromeAction, button: string, summary: string, until: number }>()
+const pending = shallowRef<{ action: ChromeAction, button: string, summary: string, until: number, proof?: ScheduleProof }>()
+const moveTarget = computed(() => {
+  const action = pending.value?.action
+  if (action?.kind === 'moveTab') return destinations.value.find(win => win.id === action.targetWindowId)
+})
 const pendingRule = computed(() => {
   const action = pending.value?.action
   if (action?.kind === 'removeRule') return profile.value?.organizer?.rules.find(rule => rule.id === action.entryId)
@@ -231,6 +336,7 @@ const keeper = computed(() => {
   if (action?.kind === 'closeDuplicates') return current.value?.tabs.find(tab => tab.id === action.keepTabId)
 })
 const reviewHeading = ref<HTMLElement>()
+const reviewButton = ref<HTMLButtonElement>()
 let returnTo: HTMLElement | null
 let expiry: number | undefined
 function cancelReview(restore = true) {
@@ -254,7 +360,8 @@ watch([search, filter, organizing], () => {
   resetSelection()
 }, { flush: 'sync' })
 watch([page, session, windowId, () => profile.value?.revision], ([view, id, win], [oldView, oldId, oldWin]) => {
-  const sameScope = view === oldView && id === oldId && win === oldWin
+  if (id !== undefined && win !== undefined && current.value) lastWindow.set(id, win)
+  const sameScope = !!profile.value && view === oldView && id === oldId && win === oldWin
   const invalidated = !!pending.value || selected.value.length > 0 || organizing.value || smart.value
   organizing.value = false
   tabPage.value = 0
@@ -263,8 +370,10 @@ watch([page, session, windowId, () => profile.value?.revision], ([view, id, win]
     editing.value = false
   }
   if (!sameScope) {
-    search.value = ''
-    filter.value = 'all'
+    // A window result can carry its query into the same profile's tab list.
+    if (id !== oldId || oldView !== 'windows' || view !== 'tabs') clearFilters()
+    windowSearch.value = ''
+    profileSearch.value = ''
     if (!busy.value) error.value = notice.value = ''
   }
   if (!busy.value && invalidated && props.visible && status.value && view === oldView) {
@@ -272,13 +381,13 @@ watch([page, session, windowId, () => profile.value?.revision], ([view, id, win]
   }
 })
 
-function review(command: ChromeCommand, button: string, summary: string, deadline = Infinity) {
+function review(command: ChromeCommand, button: string, summary: string, deadline = Infinity, proof?: ScheduleProof) {
   if (busy.value || !profile.value || pending.value) return
   smart.value = false
   const { session, revision } = profile.value
   const now = Date.now()
   const until = Math.min(now + 60_000, deadline)
-  pending.value = { action: { ...command, session, revision }, button, summary, until }
+  pending.value = { action: { ...command, session, revision }, button, summary, until, proof }
   error.value = notice.value = ''
   returnTo = document.activeElement as HTMLElement | null
   void nextTick(() => reviewHeading.value?.focus())
@@ -288,19 +397,26 @@ function expireReview() {
   cancelReview()
   notice.value = '确认已过期，请重新核对。'
 }
-function confirmReview() {
+function confirmReview(event: MouseEvent) {
   const draft = pending.value
-  if (!draft || busy.value) return
+  if (!draft || busy.value || event.currentTarget !== reviewButton.value) return
   const action = draft.action
   if (Date.now() >= draft.until || profile.value?.session !== action.session
     || profile.value.revision !== action.revision) return expireReview()
   if ('windowId' in action && action.windowId !== current.value?.id) return expireReview()
+  if (action.kind === 'moveTab' && !moveTarget.value) return expireReview()
   if (action.kind === 'groupTabs') {
     if (!validGroup(groupName.value)) return
     action.name = groupName.value.trim()
   }
   if (action.kind === 'restore' && (!pendingEntry.value?.expiresAt || attempted.value.has(action.entryId))) {
     return expireReview()
+  }
+  if (draft.proof) {
+    if (!canSubmitScheduled(action, draft.proof)) return expireReview()
+    resetSelection()
+    void run('chrome_schedule', { change: { kind: 'submit', proof: draft.proof, action } }, completed[action.kind])
+    return
   }
   submit(action)
 }
@@ -335,6 +451,14 @@ async function submit(command: ChromeCommand) {
       </button>
       <small v-if="status" class="connection" :class="{ open: profiles.length }">{{ connectionState }}</small>
     </nav>
+    <div v-if="schedule && (page !== 'schedule' || !inScope)" class="line schedule-summary">
+      <Clock3 :size="16" aria-hidden="true" />
+      <p class="grow"><bdi>{{ owner?.alias }}</bdi> · 定时整理{{ schedule.nextAt ? '已开启' : '已暂停' }}
+        <template v-if="schedule.review.length"> · {{ schedule.review.length }} 批待核对</template>
+      </p>
+      <button type="button" :disabled="busy" @click="showSchedule">查看计划</button>
+      <button type="button" :disabled="busy" @click="changeSchedule({kind: 'stop', token: schedule.token})">停止计划</button>
+    </div>
     <div v-if="status?.damaged" class="line repair" role="alert">
       <CircleAlert :size="16" aria-hidden="true" />
       <p class="grow">本目录的连接器已注册，但文件缺失或损坏。{{ status.listening ? '请先停止接收。' : '' }}可移除注册，完整解压发布包后重新注册。</p>
@@ -404,19 +528,29 @@ async function submit(command: ChromeCommand) {
 
     <div v-else-if="status" class="columns">
       <aside>
-        <h2>个人资料</h2>
+        <h2>个人资料 · {{ profiles.length }}</h2>
+        <label v-if="profiles.length > 1" class="search">
+          <Search :size="15" aria-hidden="true" />
+          <input id="chrome-profile-search" v-model="profileSearch" type="text" :disabled="busy"
+            aria-label="筛选个人资料" placeholder="筛选资料别名" autocomplete="off" />
+        </label>
+        <div v-if="profileSearch" class="line profile-count">
+          <small class="grow" role="status">{{ visibleProfiles.length ? '匹配 ' + visibleProfiles.length + ' 份' : '无匹配资料' }}</small>
+          <button type="button" :disabled="busy" @click="profileSearch = ''">清除</button>
+        </div>
         <div class="profiles">
-          <button v-for="item in profiles" :key="item.session" type="button"
+          <button v-for="item in visibleProfiles" :key="item.session" type="button"
             :aria-pressed="session === item.session" :disabled="busy" @click="chooseProfile(item)">
             <span class="avatar" aria-hidden="true">{{ Array.from(item.alias)[0] }}</span>
             <span><bdi>{{ item.alias }}</bdi>
-              <small>{{ item.windows.length }} 窗 · {{ proxyName(item.proxy) }}</small>
+              <small>{{ profileCounts(item) }}</small>
+              <small>{{ proxyName(item.proxy) }}</small>
             </span>
           </button>
         </div>
       </aside>
       <p v-if="!profile" role="status" class="notice">所选资料已断开，请在列表中重新选择。</p>
-      <div v-else class="stack">
+      <div v-else :key="profile.session" class="stack">
         <div class="line identity-line">
           <h2 class="grow"><bdi>{{ profile.alias }}</bdi></h2>
           <button type="button" :disabled="busy || !!pending" @click="submit({ kind: 'refresh' })">
@@ -437,6 +571,7 @@ async function submit(command: ChromeCommand) {
           </template>
           <template v-else-if="pending.action.kind === 'disconnect'">
             <p>将清除此资料的桌面列表。保留浏览器窗口、标签和代理设置，可在扩展中重新连接或交还控制。</p>
+            <p v-if="schedule?.options.session === profile.session">此资料的定时整理将停止，重连后需重新开启。</p>
             <p v-if="profile.organizer" class="notice">扩展会保留保护规则和整理历史。断开后，本次连接的恢复信息会失效。</p>
           </template>
           <template v-else-if="pendingRule">
@@ -458,6 +593,9 @@ async function submit(command: ChromeCommand) {
           </template>
           <template v-else-if="current">
             <p><bdi>{{ profile.alias }}</bdi> · {{ windowName(current) }} · 将处理 {{ pendingTabs.length }} 个标签页</p>
+            <p v-if="moveTarget">移入{{ windowName(moveTarget) }} · 现有 {{ moveTarget.tabs.length }} 页
+              <bdi v-if="windowTitle(moveTarget)"> · {{ windowTitle(moveTarget) }}</bdi>
+            </p>
             <template v-if="keeper">
               <p>保留第 {{ current.tabs.indexOf(keeper) + 1 }} 页 · <bdi>{{ keeper.title || '无标题' }}</bdi> · <bdi>{{ keeper.host }}</bdi></p>
               <strong>以下页面将被关闭</strong>
@@ -487,7 +625,7 @@ async function submit(command: ChromeCommand) {
             <p v-if="pending.action.kind === 'discardTab' || pending.action.kind === 'discardIdle'" class="notice">再次打开会重新加载，未保存的页面状态或草稿可能丢失。</p>
           </template>
           <div class="line">
-            <button type="button" id="confirm-chrome"
+            <button ref="reviewButton" type="button" id="confirm-chrome"
               :class="['closeTab', 'closeDuplicates', 'removeRule', 'clearHistory'].includes(pending.action.kind) ? 'danger' : 'primary'"
               :disabled="busy || (pending.action.kind === 'groupTabs' && !validGroup(groupName))"
               @click="confirmReview">{{ pending.button }}</button>
@@ -546,37 +684,53 @@ async function submit(command: ChromeCommand) {
             </section>
             <section class="card listing">
               <div class="line list-head">
-                <h2 class="grow">普通窗口 · {{ profile.windows.length }}</h2>
+                <h2 class="grow" aria-live="polite">普通窗口 · {{ windowSearch ? windows.length + ' / ' : '' }}{{ profile.windows.length }}</h2>
                 <button type="button" :disabled="busy" @click="submit({ kind: 'newWindow' })">
                   <Plus :size="15" aria-hidden="true" />新建窗口
                 </button>
               </div>
+              <div v-if="profile.tabsEnabled && profile.windows.length" class="line row">
+                <label class="grow search">
+                  <Search :size="15" aria-hidden="true" />
+                  <input id="chrome-window-search" v-model="windowSearch" type="search" :disabled="busy" aria-label="搜索本资料所有窗口的标签"
+                    placeholder="在本资料所有窗口搜索标题或主机名" autocomplete="off" />
+                </label>
+                <button v-if="windowSearch" type="button" :disabled="busy" @click="windowSearch = ''">清除搜索</button>
+              </div>
               <p v-if="!profile.windows.length" class="row">当前资料没有普通窗口。</p>
-              <div v-for="win in profile.windows" :key="win.id" class="line row">
+              <p v-else-if="!windows.length" class="row" role="status">此资料的普通窗口中没有匹配的标签页。</p>
+              <div v-for="{ win, hits } in windows" :key="win.id" class="line row window-row">
                 <AppWindow :size="20" aria-hidden="true" />
                 <div class="grow">
                   <strong>{{ windowName(win) }}</strong>
                   <span v-if="win.focused" class="badge">当前</span>
-                  <small class="clip" :title="windowTitle(win)">
+                  <small v-if="hits" class="clip" :title="hits[0].title">
+                    匹配 {{ hits.length }} / {{ win.tabs.length }} 页 · <bdi>{{ hits[0].title || hits[0].host || '无标题' }}</bdi>
+                  </small>
+                  <small v-else class="clip" :title="windowTitle(win)">
                     {{ profile.tabsEnabled ? win.tabs.length + ' 个标签页' : '未授权标签管理' }}
                     <bdi v-if="profile.tabsEnabled && windowTitle(win)"> · {{ windowTitle(win) }}</bdi>
                   </small>
                 </div>
                 <button type="button" :disabled="busy" :aria-label="'前往' + windowName(win)"
                   @click="submit({ kind: 'focusWindow', windowId: win.id })">
-                  前往<ArrowUpRight :size="14" aria-hidden="true" />
+                  前往窗口<ArrowUpRight :size="14" aria-hidden="true" />
                 </button>
                 <button type="button" v-if="profile.tabsEnabled" :disabled="busy" :aria-label="'查看' + windowName(win) + '的标签'"
-                  @click="windowId = win.id; page = 'tabs'">查看标签</button>
+                  @click="viewTabs(win)">{{ hits ? '查看匹配' : '查看标签' }}</button>
               </div>
             </section>
             <p class="notice">同一份资料的普通窗口共用代理。需要不同入口时，请在 Chrome 中另建个人资料，并单独连接扩展。</p>
           </template>
 
-          <p v-else-if="!profile.tabsEnabled" class="notice">
-            当前资料未授权标签管理。请在扩展中断开，勾选「管理标签页与分组」后重新连接。
-          </p>
-          <p v-else-if="!current" class="notice">暂无普通窗口。请先在「窗口与代理」中新建窗口。</p>
+          <div v-else-if="!profile.tabsEnabled" class="line card">
+            <p class="grow">当前资料未授权标签管理。请在扩展中断开，勾选「管理标签页与分组」后重新连接。</p>
+            <button type="button" :disabled="busy" @click="page = 'connect'">查看连接步骤</button>
+          </div>
+          <div v-else-if="!current" class="line card">
+            <p class="grow">当前资料暂无普通窗口。</p>
+            <button type="button" :disabled="busy" @click="submit({ kind: 'newWindow' })">新建窗口</button>
+          </div>
           <template v-else>
             <div class="line filters">
               <select v-model="windowId" aria-label="选择普通窗口" :disabled="busy">
@@ -584,25 +738,42 @@ async function submit(command: ChromeCommand) {
                   {{ windowName(win) }} · {{ win.tabs.length }} 页{{ win.focused ? ' · 当前' : '' }}
                 </option>
               </select>
-              <select v-if="!organizing" v-model="filter" aria-label="标签状态" :disabled="busy">
-                <option value="all">全部标签</option><option value="eligible">可分组</option>
-                <option value="grouped">已分组</option><option value="discarded">已休眠</option>
-                <option v-if="profile.organizer" value="protected">规则保护中</option>
-              </select>
-              <label v-if="!organizing" class="grow search"><Search :size="15" aria-hidden="true" />
-                <input v-model="search" type="search" :disabled="busy" aria-label="搜索标签" placeholder="搜索标题或主机名" autocomplete="off" />
-              </label>
-              <button v-if="!organizing" type="button" id="ai-tabs" :aria-pressed="smart" :disabled="busy"
-                @click="smart = !smart">{{ smart ? '返回手动管理' : 'AI 智能分类' }}</button>
-              <button v-if="!smart" type="button" id="auto-organize" :aria-pressed="organizing" :disabled="busy"
-                @click="organizing = !organizing">{{ organizing ? '返回手动管理' : '自动整理' }}</button>
+              <template v-if="page === 'tabs'">
+                <select v-if="!organizing" v-model="filter" aria-label="标签状态" :disabled="busy">
+                  <option value="all">全部标签</option><option value="eligible">可分组</option>
+                  <option value="grouped">已分组</option><option value="discarded">已休眠</option>
+                  <option value="active">当前页</option><option value="pinned">已固定</option>
+                  <option value="audible">播放声音</option>
+                  <option v-if="profile.organizer" value="protected">规则保护中</option>
+                </select>
+                <label v-if="!organizing" class="grow search"><Search :size="15" aria-hidden="true" />
+                  <input v-model="search" type="search" :disabled="busy" aria-label="搜索标签" placeholder="在本窗口搜索标题或主机名" autocomplete="off" />
+                </label>
+                <button v-if="!organizing && (search || filter !== 'all')" type="button" id="clear-tab-filters"
+                  :disabled="busy" @click="clearFilters">清空筛选</button>
+                <button v-if="!organizing" type="button" id="ai-tabs" :aria-pressed="smart" :disabled="busy"
+                  @click="smart = !smart">{{ smart ? '返回手动管理' : 'AI 智能分类' }}</button>
+                <button v-if="!smart" type="button" id="auto-organize" :aria-pressed="organizing"
+                  :disabled="busy || (inScope && !!schedule?.options.group)"
+                  @click="organizing = !organizing">{{ organizing ? '返回手动管理' : '自动整理' }}</button>
+              </template>
             </div>
-            <ChromeOrganizer v-if="organizing" :current="current" :busy="busy" @review="reviewSuggestion" />
+            <p v-if="page === 'tabs' && inScope && schedule?.options.group" class="notice">
+              此窗口已设置定时分组。若要使用「自动整理」的本轮保护，请先停止计划。页面和站点保护仍然有效。
+            </p>
+            <template v-if="page === 'schedule'">
+              <p v-if="!profile.organizer" class="notice">需使用支持保护规则与整理历史的扩展，请升级后重新连接。</p>
+              <p v-else-if="schedule && !inScope" class="notice">同时只能开启一个计划。请先停止现有计划，再选择其他窗口。</p>
+              <ChromeSchedule v-else-if="!pending && visible" :key="profile.session + '-' + current.id"
+                :profile="profile" :current="current" :window-name="windowName(current) ?? '普通窗口'" :busy="busy"
+                :active="schedule" @change="changeSchedule" @review="reviewScheduled" />
+            </template>
+            <ChromeOrganizer v-else-if="organizing" :current="current" :busy="busy" @review="reviewSuggestion" />
             <AiTabs v-else-if="smart && visible && !pending && !busy" :tabs="eligible" :initial="selected"
               @review="reviewAiGroup" @cancel="smart = false" @ai="emit('ai')" />
             <section v-else class="card listing">
               <div class="line list-head">
-                <strong class="grow">{{ matches.length }} 页 · 已选 {{ selected.length }}</strong>
+                <strong class="grow" aria-live="polite">{{ matches.length }} / {{ current.tabs.length }} 页 · 可分组 {{ eligible.length }} · 已选 {{ selected.length }}</strong>
                 <button type="button" :disabled="busy || (!selected.length && (!eligible.length || eligible.length > 50))"
                   @click="selected = selected.length ? [] : eligible.map(tab => tab.id)">
                   {{ selected.length ? '清空选择' : '全选可分组页' }}
@@ -625,7 +796,7 @@ async function submit(command: ChromeCommand) {
                       :disabled="busy || !groupable(tab) || (selected.length >= 50 && !selectedIds.has(tab.id))" />
                     <span class="grow">
                       <bdi class="clip" :title="tab.title">{{ tab.title || '无标题' }}</bdi>
-                      <small><bdi>{{ tab.host || '非普通网页' }}</bdi>
+                      <small>第 {{ current.tabs.indexOf(tab) + 1 }} 页 · <bdi>{{ tab.host || '非普通网页' }}</bdi>
                         <span v-if="tabState(tab)" class="badge">{{ tabState(tab) }}</span>
                       </small>
                     </span>
@@ -649,7 +820,9 @@ async function submit(command: ChromeCommand) {
                       @click="review({ kind: 'closeTab', windowId: current.id, tabIds: [tab.id] }, '确认关闭', '关闭这个标签页？')">关闭标签</button>
                     <template v-if="destinations.length && !tab.pinned && !tab.grouped && current.tabs.length > 1">
                       <select v-model="moveTo" aria-label="移到同资料窗口" :disabled="busy">
-                        <option v-for="win in destinations" :key="win.id" :value="win.id">{{ windowName(win) }}</option>
+                        <option v-for="win in destinations" :key="win.id" :value="win.id" :title="windowTitle(win)">
+                          {{ windowName(win) }} · {{ win.tabs.length }} 页{{ win.focused ? ' · 当前' : '' }}
+                        </option>
                       </select>
                       <button type="button" :disabled="busy || moveTo === undefined" @click="previewMove(tab.id)">
                         移动到此窗口
@@ -700,6 +873,7 @@ input:is([type="radio"], [type="checkbox"]) { width: 16px; height: 16px; flex-sh
 .connection::before { content: ''; display: inline-block; margin: 0 7px 2px 0; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .repair { color: var(--accent); border: 1px solid var(--accent); border-radius: 8px; padding: 9px 12px; }
 .repair p { color: inherit; }
+.schedule-summary { padding: 8px 12px; background: var(--selected); border-radius: 8px; }
 .card { border: 1px solid var(--border); background: var(--paper); border-radius: 12px; padding: 14px; }
 .guide h2, aside h2, .identity-line h2, .review h2 { font-size: 16px; }
 .guide ol { list-style: none; counter-reset: step; padding: 0; margin: 10px 0; }
@@ -711,8 +885,15 @@ input:is([type="radio"], [type="checkbox"]) { width: 16px; height: 16px; flex-sh
 .guide p { margin-top: 3px; }
 .columns { display: grid; grid-template-columns: 205px minmax(0, 1fr); gap: 16px; align-items: start; }
 aside h2 { min-height: 32px; }
-.profiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 12px; }
-.profiles button { justify-content: start; text-align: left; padding: 12px 10px; min-height: 68px; gap: 10px; font-size: 14px; }
+.profile-count { margin-top: 6px; }
+.profile-count .grow { flex-basis: 90px; }
+.profiles {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
+  margin-top: 10px; max-height: 65vh; overflow: auto;
+}
+.profiles button { justify-content: start; text-align: left; padding: 8px 10px; gap: 10px; font-size: 14px; }
+.profiles button:focus-visible { outline-offset: -4px; }
+.profiles button span, .identity-line bdi { min-width: 0; }
 .avatar {
   flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; background: #244563; color: white;
   width: 32px; height: 32px; font-size: 15px; font-weight: 600;
@@ -732,7 +913,8 @@ aside h2 { min-height: 32px; }
 .clip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search { position: relative; }
 .search svg { position: absolute; left: 10px; }
-.search input[type="search"] { width: 100%; padding-left: 32px; }
+.search input:is([type="search"], [type="text"]) { width: 100%; min-width: 0; padding-left: 32px; }
+.filters .search { flex-basis: 212px; }
 .hint { background: var(--wash); padding: 0 13px 8px; }
 .checked { background: var(--selected); }
 .tab:last-child { border-radius: 0 0 12px 12px; }
@@ -746,8 +928,8 @@ aside h2 { min-height: 32px; }
 @media (max-width: 790px) {
   .columns { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   aside h2 { font-size: 14px; min-height: auto; }
-  .profiles { grid-template-columns: repeat(auto-fit, minmax(min(186px, 100%), 1fr)); margin-top: 6px; }
-  .profiles button { padding-block: 7px; min-height: 54px; }
+  .profiles { grid-template-columns: repeat(auto-fit, minmax(min(182px, 100%), 1fr)); max-height: 180px; }
+  .profiles button { padding-block: 5px; }
 }
 @media (max-width: 580px) {
   .sections { gap: 2px; }
@@ -756,6 +938,8 @@ aside h2 { min-height: 32px; }
   .connection { width: 100%; }
   .row, .list-head { padding-inline: 9px; }
   .list-head .grow, .row > .grow { flex-basis: 90px; }
+  .filters .search, .window-row > .grow { flex-basis: calc(100% - 30px); }
+  .window-row { justify-content: end; }
   .manage { padding-left: 0; }
 }
 </style>

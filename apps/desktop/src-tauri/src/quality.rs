@@ -651,7 +651,13 @@ pub(crate) fn quality_clear(app: AppHandle, id: u32) -> Result<View> {
 #[cfg(feature = "native-smoke")]
 pub fn perf_quality(app: &AppHandle) -> impl FnOnce() -> usize {
     use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    // The rolling window only retains 120 readings, shorter than a soak run.
+    let total = Arc::new(AtomicUsize::new(0));
+    let accepted = total.clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let seen_error = failed.clone();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let config = Config {
@@ -666,11 +672,26 @@ pub fn perf_quality(app: &AppHandle) -> impl FnOnce() -> usize {
         .start(
             config,
             None,
-            move || publish(&app),
+            move || {
+                // Check before an old gap or failed reading can roll out of the window.
+                let state = app.state::<Service>();
+                if state
+                    .lock()
+                    .unwrap()
+                    .view
+                    .current
+                    .as_ref()
+                    .is_some_and(|s| s.readings.iter().any(|r| r.error.is_some()))
+                {
+                    seen_error.store(true, Ordering::Relaxed);
+                }
+                publish(&app);
+            },
             move |config, active| {
                 let reading = measure(config, active, |_, _| unreachable!());
                 if reading.tcp_ms.is_some() && reading.error.is_none() {
                     listener.accept().expect("expected our loopback connection");
+                    accepted.fetch_add(1, Ordering::Relaxed);
                 }
                 reading
             },
@@ -680,7 +701,11 @@ pub fn perf_quality(app: &AppHandle) -> impl FnOnce() -> usize {
         let id = initial.current.unwrap().id;
         let session = service.stop(id).unwrap().current.unwrap();
         assert!(!session.readings.is_empty());
+        assert!(
+            !failed.load(Ordering::Relaxed),
+            "loopback probe failure or sampling gap"
+        );
         assert!(session.readings.iter().all(|r| r.error.is_none()));
-        session.readings.len()
+        total.load(Ordering::Relaxed)
     }
 }

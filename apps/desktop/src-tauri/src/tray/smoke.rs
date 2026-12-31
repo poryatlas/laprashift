@@ -127,6 +127,10 @@ pub fn exercise_tray(window: &WebviewWindow, check: impl Fn(&str)) {
     let entry = save_self(app);
     menu(app, "show");
     shown(true);
+    if std::env::var("LAPRASHIFT_TEST_GUIDE").is_ok_and(|v| v == "check-local-10808") {
+        check("guide");
+        println!("Native onboarding discovery completed, no settings applied");
+    }
     check("draft");
     // Start the recorder while visible. Its next sample must arrive hidden.
     // Stop via the menu instead of invoking the perf sampler's stop closure.
@@ -197,6 +201,30 @@ pub fn exercise_tray(window: &WebviewWindow, check: impl Fn(&str)) {
     println!(
         "Resident close and double quick command: one already-running skip, Vue result received"
     );
+    // A plain Show preserves the draft above. Only explicit page commands
+    // should navigate, including after WebView2 has had time to suspend.
+    for (id, stage) in [
+        ("chrome", "page-chrome"),
+        ("traffic", "page-traffic"),
+        ("diagnosis", "page-quality"),
+        ("journal", "page-journal"),
+        ("home", "page-home"),
+    ] {
+        window
+            .eval("document.querySelector('#hide').click()")
+            .unwrap();
+        shown(false);
+        if id == "chrome" {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        menu(app, id);
+        shown(true);
+        check(stage);
+    }
+    assert!(!quality::quality_status(app.state()).unwrap().running());
+    assert!(!traffic::status(app).running);
+    assert!(!chrome_history::running(app));
+    println!("Five tray destinations restored the window without starting any recorder");
     drop(cleanup);
     assert!(!available(app));
     assert_eq!(hide_to_tray(app.clone()), Err(UNAVAILABLE));

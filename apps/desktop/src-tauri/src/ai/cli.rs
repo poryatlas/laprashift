@@ -1,5 +1,6 @@
 //! Short-lived Pi RPC clients. No shell, persisted sessions or changes to Pi's model settings.
 use super::{identifier, transport, Config, Result};
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::env;
@@ -9,6 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::LazyLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -409,11 +411,7 @@ impl Rpc {
             return Err("protocol");
         }
         if response["success"] != true {
-            return Err(if command == "prompt" {
-                provider_error(&response["error"])
-            } else {
-                "pi"
-            });
+            return Err(provider_error(&response["error"]));
         }
         Ok(response)
     }
@@ -438,6 +436,7 @@ fn model(value: &Value) -> Option<Config> {
         base_url: base.into(),
         api: api.into(),
         auth: "pi".into(),
+        proxy_port: None,
     })
 }
 
@@ -488,25 +487,90 @@ fn verify(state: &Value, config: &Config) -> Result<()> {
 
 // Never propagate provider text. It may contain request URLs, user names
 // or authorization details. Return only stable categories to the webview.
+fn http_error(status: u64) -> Option<&'static str> {
+    match status {
+        401 | 403 => Some("pi_auth"),
+        402 | 429 => Some("rate"),
+        404 => Some("not_found"),
+        408 | 504 => Some("timeout"),
+        400 | 405 | 422 => Some("invalid"),
+        500..=599 => Some("server"),
+        _ => None,
+    }
+}
+
 fn provider_error(error: &Value) -> &'static str {
-    let message = error.as_str().unwrap_or_default().to_ascii_lowercase();
+    // A provider's own error code need not be an HTTP status.
+    for key in ["status", "statusCode"] {
+        let field = &error[key];
+        let status = field.as_u64().or_else(|| field.as_str()?.parse().ok());
+        if let Some(category) = status.and_then(http_error) {
+            return category;
+        }
+    }
+    // Only parse the message. A bare number needs a recognizable status
+    // format so request IDs, port numbers and durations don't look like 401s.
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:http(?:/\d(?:\.\d)?)?(?:\s+error)?|status(?:\s*code)?)\b",
+            r"[\s:=]+([45][0-9]{2})(?:[\s:),]|$)",
+            r"|\bprovider\s+error\s*\(([45][0-9]{2})\)",
+            r"|^\s*([45][0-9]{2})(?:\s*$|\s*[:{]|\s+(?:unauthorized|forbidden|invalid|",
+            r"(?:401|403) invalid token|access denied|permission denied|you do not have (?:permission|access)|",
+            r"overloaded|bad request|too many requests|not found|internal server error|",
+            r"service unavailable|gateway timeout|request timeout)\b)",
+        ))
+        .unwrap()
+    });
+    let text = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .unwrap_or_default();
+    if let Some(category) = STATUS.captures_iter(text).find_map(|m| {
+        let (_, [code]) = m.extract();
+        http_error(code.parse().ok()?)
+    }) {
+        return category;
+    }
+    let mut message = text.to_owned();
+    for field in [&error["code"], &error["type"]] {
+        if let Some(text) = field.as_str() {
+            message.push(' ');
+            message.push_str(text);
+        }
+    }
+    message.make_ascii_lowercase();
+    let message = message.replace('_', " ");
     let contains = |words: &[&str]| words.iter().any(|s| message.contains(s));
     if contains(&[
-        "401",
-        "403",
         "unauthorized",
+        "authentication failed",
+        "authentication required",
+        "authentication is required",
+        "authentication error",
+        "authenticationerror",
+        "invalid authentication",
+        "not authenticated",
+        "invalid authorization",
+        "invalid access token",
         "invalid api key",
+        "incorrect api key",
         "no api key",
+        "missing api key",
+        "token expired",
+        "expired token",
         "forbidden",
         "credential store",
     ]) {
         "pi_auth"
-    } else if contains(&["429", "rate limit", "too many requests", "quota"]) {
+    } else if contains(&["rate limit", "too many requests", "quota"]) {
         "rate"
-    } else if contains(&["timeout", "timed out", "408", "504"]) {
+    } else if contains(&["timeout", "timed out", "etimedout"]) {
         "timeout"
-    } else if contains(&["404", "model not found"]) {
+    } else if contains(&["model not found", "unknown model", "unknown provider"]) {
         "not_found"
+    } else if contains(&["bad request", "invalid request", "unsupported parameter"]) {
+        "invalid"
     } else if contains(&[
         "connection",
         "fetch failed",
@@ -514,9 +578,15 @@ fn provider_error(error: &Value) -> &'static str {
         "certificate",
         "econn",
         "enotfound",
+        "eai again",
+        "enetunreach",
     ]) {
         "network"
-    } else if contains(&["500", "502", "503", "unavailable"]) {
+    } else if contains(&[
+        "internal server error",
+        "service unavailable",
+        "bad gateway",
+    ]) {
         "server"
     } else {
         "pi"

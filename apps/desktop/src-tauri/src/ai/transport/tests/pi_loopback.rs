@@ -91,6 +91,19 @@ fn isolated_pi_cli_roundtrip() {
     }
     thread::scope(|scope| {
         let client = scope.spawn(|| crate::ai::tests::validate_pi_tasks(Some(&base)));
+        for (marker, answer) in [
+            ("ping", "OK"),
+            ("API 参考", r#"{"groups":[{"name":"文档","ids":[2,1]}]}"#),
+            (
+                "startGB",
+                r#"{"deltaGB":1.4,"cpuPercent":null,"cause":null}"#,
+            ),
+        ] {
+            let (mut stream, body) = receive(&listener, &client);
+            assert_eq!(body["model"], "primary");
+            assert!(body["messages"].to_string().contains(marker));
+            reply(&mut stream, "primary", answer);
+        }
         for tabs in [true, false] {
             let (mut stream, body) = receive(&listener, &client);
             assert!(body["model"] == "primary");

@@ -67,6 +67,7 @@ export interface ChromeStatus {
   damaged: boolean
   listening: boolean
   profiles: Profile[]
+  schedule?: ChromeSchedule | null
 }
 
 export type ProxyChoice = 'local' | 'direct' | 'release'
@@ -74,6 +75,30 @@ export type OrganizerCommand =
   | { kind: 'classifyTabs', windowId: number, tabIds: number[], name: string }
   | { kind: 'closeDuplicates', windowId: number, tabIds: number[], keepTabId: number }
   | { kind: 'discardIdle', windowId: number, tabIds: number[], idleMinutes: number }
+export interface ScheduleOptions {
+  session: number
+  windowId: number
+  intervalMinutes: number
+  group: boolean
+  duplicates: boolean
+  idleMinutes: number | null
+}
+export type ScheduleAction = OrganizerCommand & { revision: number }
+export interface ChromeSchedule {
+  token: number
+  options: ScheduleOptions
+  running: boolean
+  nextAt: number | null
+  lastAt: number | null
+  result: string | null
+  count: number
+  reviewAt: number | null
+  review: ScheduleAction[]
+}
+export type ScheduleChange =
+  | { kind: 'start', token: number, allowGroup: boolean }
+  | { kind: 'review', token: number, revision: number }
+  | { kind: 'stop', token: number }
 export type RecordCommand =
   | { kind: 'restore' | 'removeRule', entryId: string }
   | { kind: 'clearHistory' }
@@ -135,7 +160,7 @@ function knownError(error: unknown): error is keyof typeof errors {
   return typeof error === 'string' && Object.hasOwn(errors, error)
 }
 
-function message(error: unknown) {
+export function message(error: unknown) {
   return knownError(error) ? errors[error] : '操作结果未知，请在 Chrome 中核对。'
 }
 
@@ -171,8 +196,11 @@ export function useChrome(visible: () => boolean, onBusy: (value: boolean) => vo
       if (generation !== token) return
       const prior = status.value
       if (next.damaged && !prior?.damaged) notice.value = ''
-      // Within one session, unchanged revisions have identical windows and tabs.
+      // The scheduler can report a skipped or empty round with no change to Chrome.
       if (!prior || prior.registered !== next.registered || prior.damaged !== next.damaged || prior.listening !== next.listening
+        || prior.schedule?.token !== next.schedule?.token || prior.schedule?.running !== next.schedule?.running
+        || prior.schedule?.lastAt !== next.schedule?.lastAt || prior.schedule?.reviewAt !== next.schedule?.reviewAt
+        || prior.schedule?.nextAt !== next.schedule?.nextAt || prior.schedule?.review.length !== next.schedule?.review.length
         || prior.profiles.length !== next.profiles.length || next.profiles.some((item, index) =>
           prior.profiles[index].session !== item.session || prior.profiles[index].revision !== item.revision)) {
         status.value = next
@@ -202,7 +230,7 @@ export function useChrome(visible: () => boolean, onBusy: (value: boolean) => vo
     })
   }, { immediate: true })
 
-  async function run(command: 'chrome_registration' | 'chrome_link' | 'chrome_action',
+  async function run(command: 'chrome_registration' | 'chrome_link' | 'chrome_action' | 'chrome_schedule',
     args: Record<string, unknown>, success: string): Promise<'done' | 'unknown' | keyof typeof errors> {
     if (!visible() || !status.value || busy.value) return 'cancelled'
     const token = ++generation

@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
-  aiChoices, aiError, analyzeAi, cancelAi, classifyAi, listModels, pickPi, readPiInfo, testModel,
+  aiChoices, aiError, analyzeAi, cancelAi, classifyAi, listModels, pickPi, readPiInfo, saveAi, saveAiConnection, testModel,
   type AiConfig, type AiStatus,
 } from './ai'
 
@@ -11,19 +11,82 @@ const state: AiStatus = { current: config, previous: null, revision: 3, savedBas
 const tabs = [{ id: 1, host: 'one.example' }, { id: 2, host: 'two.example' }]
 const metrics = { scope: 'chrome' as const, minutes: 1, startMiB: 25, endMiB: 50, peakMiB: 60, processes: 4, cpuPercent: null, samples: 2, missing: 0 }
 const group = { name: '文档', ids: [1, 2] }
+const monitorAnswer = { deltaGB: 1.4, cpuPercent: null, cause: null }
 beforeEach(() => { call.mockReset().mockResolvedValue(undefined) })
+
+it('separates connection storage from model activation and passes the selected proxy through every exchange', async () => {
+  const model = { ...config, proxyPort: 10808 }
+  const connection = { ...model, model: '' }
+  const saved = { ...state, revision: 4, connection }
+  const applied = { ...state, revision: 5, current: model, connection: { ...connection, proxyPort: 7890 } }
+  call.mockResolvedValueOnce(saved).mockResolvedValueOnce(applied)
+  expect(await saveAiConnection(3, connection, '')).toBe(saved)
+  expect(await saveAi(4, model, '')).toBe(applied)
+  expect(call.mock.calls).toEqual([
+    ['ai_save_connection', { revision: 3, config: connection, key: '' }],
+    ['ai_save', { revision: 4, config: model, key: '' }],
+  ])
+  call.mockClear().mockResolvedValueOnce(['fixture']).mockResolvedValueOnce('OK')
+    .mockResolvedValueOnce(JSON.stringify({ groups: [group] })).mockResolvedValueOnce(JSON.stringify(monitorAnswer))
+    .mockResolvedValueOnce(JSON.stringify({ groups: [group] }))
+    .mockResolvedValueOnce(JSON.stringify({ observations: ['上升'], uncertainties: ['缺测'], suggestions: ['复查'] }))
+  await listModels(connection, '')
+  await testModel(model, '', true)
+  await classifyAi(applied, tabs)
+  await analyzeAi(applied, metrics)
+  expect(call.mock.calls.map(([, arg]) => arg.request.task)).toEqual(['models', 'connection', 'tabs', 'monitorCheck', 'tabs', 'monitor'])
+  for (const [command, { request }] of call.mock.calls) {
+    expect(command).toBe('ai_exchange')
+    expect(request.config.proxyPort).toBe(10808)
+  }
+})
+
+it('stops on proxy failure without attempting a direct request', async () => {
+  call.mockRejectedValueOnce('proxy')
+  const results = await testModel({ ...config, proxyPort: 7890 }, '', true)
+  expect(results.map(c => c.status)).toEqual(['failed', 'skipped', 'skipped'])
+  expect(results[0].reason).toContain('不会回退到直连')
+  expect(call).toHaveBeenCalledTimes(1)
+})
 
 it('uses only explicit synthesis requests without task revisions and checks each response', async () => {
   call.mockResolvedValueOnce('OK').mockResolvedValueOnce(JSON.stringify({ groups: [group] }))
-    .mockResolvedValueOnce('{"deltaGB":1.4,"cpuPercent":null,"cause":null}')
+    .mockResolvedValueOnce(JSON.stringify(monitorAnswer))
   expect((await testModel(config, '', true)).map(t => t.status)).toEqual(['passed', 'passed', 'passed'])
   expect(call.mock.calls.map(([, arg]) => arg.request.task)).toEqual(['connection', 'tabs', 'monitorCheck'])
   for (const [, { request }] of call.mock.calls) expect(request.revision).toBeUndefined()
 })
 
-it('does not infer CPU from missing data or accept a fabricated explanation', async () => {
-  call.mockResolvedValueOnce('OK').mockResolvedValueOnce('{"groups":[]}').mockResolvedValueOnce('{"deltaGB":1.4,"cpuPercent":0,"cause":"web"}')
-  expect((await testModel(config, '', true)).map(t => t.status)).toEqual(['passed', 'failed', 'failed'])
+it('allows either order for the two API pages and floating point rounding of the growth', async () => {
+  call.mockResolvedValueOnce('OK').mockResolvedValueOnce(JSON.stringify({ groups: [{ ...group, ids: [2, 1] }] }))
+    .mockResolvedValueOnce(JSON.stringify({ ...monitorAnswer, deltaGB: 4.6 - 3.2 }))
+  expect((await testModel(config, '', true)).map(t => t.status)).toEqual(['passed', 'passed', 'passed'])
+})
+
+it.each([
+  { groups: [] },
+  { groups: [{ ...group, ids: [1, 3] }] },
+  { groups: [{ ...group, ids: [3, 2] }] },
+  { groups: [{ ...group, ids: [1, 2, 3] }] },
+])('fails an incorrect sample grouping %j and still checks monitoring', async answer => {
+  call.mockResolvedValueOnce('OK').mockResolvedValueOnce(JSON.stringify(answer))
+    .mockResolvedValueOnce(JSON.stringify(monitorAnswer))
+  const checks = await testModel(config, '', true)
+  expect(checks.map(t => t.status)).toEqual(['passed', 'failed', 'passed'])
+  expect(checks[1].reason).toBe(aiError('protocol'))
+})
+
+it.each([
+  { deltaGB: 1.400001 },
+  { deltaGB: '1.4' },
+  { cpuPercent: 0 },
+  { cause: 'web' },
+  { cause: undefined },
+  { extra: true },
+])('rejects incorrect or invented sample metrics %j', async fields => {
+  call.mockResolvedValueOnce('OK').mockResolvedValueOnce(JSON.stringify({ groups: [group] }))
+    .mockResolvedValueOnce(JSON.stringify({ ...monitorAnswer, ...fields }))
+  expect((await testModel(config, '', true)).map(t => t.status)).toEqual(['passed', 'passed', 'failed'])
 })
 
 it('never echoes wire errors or switches endpoints after an auth failure', async () => {
@@ -33,6 +96,40 @@ it('never echoes wire errors or switches endpoints after an auth failure', async
   expect(JSON.stringify(results)).not.toContain('temporary')
   expect(aiError('private server error')).not.toContain('private')
   expect(call).toHaveBeenCalledTimes(1)
+})
+
+it.each(['missing_key', 'vault'])('reports %s to settings and stops even after a successful check', async code => {
+  call.mockResolvedValueOnce('OK').mockRejectedValueOnce(code)
+  await expect(testModel({ ...config, auth: 'bearer' }, '', true)).rejects.toBe(code)
+  expect(call.mock.calls.map(([, arg]) => arg.request.task)).toEqual(['connection', 'tabs'])
+})
+
+it('distinguishes missing credentials, temporary vault errors and incomplete rollback without echoing details', () => {
+  expect(aiError('missing_key')).toContain('重新填写')
+  expect(aiError('vault')).toContain('重试')
+  expect(aiError('vault')).not.toContain('未找到')
+  expect(aiError('rollback_failed')).toContain('原选择未变')
+  expect(aiError('rollback_failed')).toContain('先核对密钥是否仍在使用')
+  expect(aiError('vault: private details')).not.toContain('private')
+})
+
+it.each([
+  ['pi_auth', '401', '在 Pi 中'],
+  ['invalid', '配置', '接口类型'],
+  ['not_found', '404', '模型 ID'],
+  ['rate', '429', '额度'],
+  ['network', '网络', '证书'],
+  ['timeout', '超时', '计费'],
+])('explains %s and stops the remaining Pi tests without retrying', async (code, category, advice) => {
+  const pi = { ...config, source: 'pi', provider: 'example', auth: 'pi' } as const
+  call.mockRejectedValueOnce(code)
+  const checks = await testModel(pi, '', true)
+  expect(call).toHaveBeenCalledTimes(1)
+  expect(call.mock.calls[0][1].request).toMatchObject({ config: pi, key: '', task: 'connection' })
+  expect(checks.map(c => c.status)).toEqual(['failed', 'skipped', 'skipped'])
+  expect(checks[0].reason).toContain(category)
+  expect(checks[0].reason).toContain(advice)
+  expect(aiError('auth')).not.toContain('Pi')
 })
 
 it('propagates stale configuration instead of reporting a partial test result', async () => {
@@ -51,6 +148,12 @@ it('only serializes fresh ordinal IDs and whitelisted fields', async () => {
   await expect(classifyAi(state, [{ ...tabs[0], title: 'https://example.test/path' }, tabs[1]])).rejects.toBe('invalid')
   await expect(classifyAi({ ...state, current: null }, tabs)).rejects.toBe('stale')
   expect(call).toHaveBeenCalledTimes(1)
+})
+
+it('keeps sample expectations separate from real tab selections', async () => {
+  const otherGroup = { ...group, ids: [1, 3] }
+  call.mockResolvedValueOnce(JSON.stringify({ groups: [otherGroup] }))
+  expect(await classifyAi(state, [...tabs, { id: 3, host: 'three.example' }])).toEqual([otherGroup])
 })
 
 it.each([

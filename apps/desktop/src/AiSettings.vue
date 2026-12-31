@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { Activity, FolderOpen, RefreshCw, ShieldCheck, SlidersHorizontal, Undo2 } from '@lucide/vue'
+import { Activity, CircleAlert, CircleCheck, FolderOpen, RefreshCw, Save, ShieldCheck, SlidersHorizontal, Undo2 } from '@lucide/vue'
 import {
-  aiChoices, aiError, cancelAi, forgetAi, listModels, piVersions, pickPi, readAi, readPiInfo, saveAi, testModel,
+  aiChoices, aiDuration, aiError, aiRoute, cancelAi, forgetAi, listModels, piVersions, pickPi, readAi, readPiInfo,
+  saveAi, saveAiConnection, testModel, useAiElapsed,
   type AiCheck, type AiChoice, type AiConfig, type AiSource, type AiStatus, type PiInfo,
 } from './ai'
+import { parsePort } from './preferences'
 
 const props = defineProps<{ visible: boolean }>()
 const emit = defineEmits<{ busy: [value: boolean] }>()
@@ -25,34 +27,71 @@ const samples = [
 ] as const
 const outcomes = { passed: '通过', failed: '未通过', skipped: '未测试' }
 const state = shallowRef<AiStatus>()
-const draft = ref<AiConfig | null>(null)
+const defaultPort = 10808
+const draft = ref<Omit<AiConfig, 'proxyPort'> | null>(null)
 const source = computed(() => draft.value?.source ?? 'rules')
+const proxy = ref(false)
+const portText = ref(String(defaultPort))
+const loopback = computed(() => /^https?:\/\/(?:(?:[a-z0-9-]+\.)*localhost|127(?:\.\d{1,3}){3})(?:[:/]|$)/.test(draft.value?.baseUrl ?? ''))
+const viaProxy = computed(() => source.value === 'custom' && proxy.value && !loopback.value)
+const port = computed(() => parsePort(portText.value))
+const validProxy = computed(() => !viaProxy.value || port.value !== null)
+// Invalid port text must never turn a pending proxy request into a direct one.
+const candidate = computed<AiConfig | null>(() => {
+  const config = draft.value
+  if (config?.source !== 'custom') return config
+  if (!validProxy.value) return null
+  return { ...config, proxyPort: viaProxy.value ? port.value : null }
+})
+const route = computed(() => candidate.value ? aiRoute(candidate.value) : '代理端口无效')
 const pi = shallowRef<PiInfo | null>()
 const piLocated = computed(() => source.value === 'pi' && !!pi.value?.path)
 const catalog = shallowRef<AiChoice[]>([])
-const providers = computed(() => [...new Set(catalog.value.map(c => c.provider))])
-const local = computed(() => catalog.value.filter(c => c.provider === draft.value?.provider))
-const preferred = computed(() => local.value.find(c => c.preferred)?.model)
+const providers = computed(() => {
+  const counts = new Map<string, number>()
+  for (const { provider } of catalog.value) counts.set(provider, (counts.get(provider) ?? 0) + 1)
+  return counts
+})
+const providerFilter = ref('')
 const remote = shallowRef<string[]>()
 const search = ref('')
-const models = computed(() => {
-  const ids = remote.value ?? local.value.map(c => c.model)
-  const term = search.value.trim().toLowerCase()
-  return ids.filter(id => id.toLowerCase().includes(term))
+const models = computed<AiChoice[]>(() => {
+  const config = candidate.value
+  if (!config) return []
+  const choices = remote.value?.map(model => ({ ...config, model })) ?? catalog.value
+  const terms = search.value.toLowerCase().trim().split(/\s+/)
+  return choices.filter(c => {
+    if (providerFilter.value && c.provider !== providerFilter.value) return false
+    const text = (c.source === 'pi' ? c.provider + ' ' + c.model : c.model).toLowerCase()
+    return terms.every(t => text.includes(t))
+  })
 })
 const key = ref('')
-const saved = computed(() => !!draft.value && state.value?.savedBases.includes(draft.value.baseUrl))
+const validKey = computed(() => /^[!-~]{1,2048}$/.test(key.value))
+// Keep the association visible for removal even when Windows no longer has the key.
+const missingBases = ref(new Set<string>())
+function keyState(baseUrl: string) {
+  if (missingBases.value.has(baseUrl)) return 'missing'
+  return state.value?.savedBases.includes(baseUrl) ? 'linked' : 'none'
+}
+const canReuseKey = computed(() => !!draft.value && keyState(draft.value.baseUrl) === 'linked')
 const checks = shallowRef<AiCheck[]>([])
 const report = computed(() => samples.map(s => ({ ...s, result: checks.value.find(c => c.kind === s.id) })))
+const failed = computed(() => checks.value.some(c => c.status === 'failed'))
 const error = ref('')
 const notice = ref('')
-type Review = { kind: 'apply' | 'rules' } | { kind: 'forget', baseUrl: string }
+type Review = { kind: 'apply' | 'rules' | 'connection' } | { kind: 'forget', baseUrl: string }
 const review = ref<Review>()
 type Operation = 'read' | 'probe' | 'catalog' | 'list' | 'connect' | 'test' | 'write'
 const operation = ref<Operation>()
 const busy = computed(() => !!operation.value || !props.visible)
 const sending = computed(() => ['catalog', 'list', 'connect', 'test'].includes(operation.value ?? ''))
+const elapsed = useAiElapsed(sending)
 
+function sameModel(a: AiConfig, b: AiConfig | null) {
+  return !!b && a.source === b.source && a.provider === b.provider && a.model === b.model &&
+    a.baseUrl === b.baseUrl && a.api === b.api && a.auth === b.auth && (a.proxyPort ?? null) === (b.proxyPort ?? null)
+}
 function label(config: AiConfig) {
   const name = sources.find(s => s.id === config.source)?.name
   return [name, config.source !== 'custom' && config.provider, config.model].filter(Boolean).join(' · ')
@@ -60,7 +99,7 @@ function label(config: AiConfig) {
 function authLabel(config: AiConfig) {
   if (config.auth === 'pi') return 'Pi 管理授权'
   if (config.auth === 'none') return '无需认证'
-  return state.value?.savedBases.includes(config.baseUrl) ? '已保存密钥' : '需填写密钥'
+  return { missing: '未找到密钥', linked: '已关联密钥', none: '需填写密钥' }[keyState(config.baseUrl)]
 }
 
 // The native service validates the full address again. Never repeat a URL
@@ -70,28 +109,39 @@ const validAddress = computed(() => {
   return /^(?:https:\/\/[a-z0-9.-]+(?::[1-9]\d{0,4})?|http:\/\/(?:127\.0\.0\.1|localhost):[1-9]\d{0,4})(?:\/[A-Za-z0-9~._-]+)*$/.test(url)
     && !/\/(?:\.{1,2}|models|completions|responses|embeddings)(?:\/|$)/i.test(url)
 })
-const authorized = computed(() => {
-  const config = draft.value
+const discovered = computed(() => {
+  const config = candidate.value
+  if (!config) return false
+  return config.source === 'pi' ? catalog.value.some(c => sameModel(c, config)) : !!remote.value?.includes(config.model)
+})
+const canRequest = computed(() => {
+  const config = candidate.value
   if (!config || !validAddress.value) return false
-  if (config.source === 'pi') return piLocated.value && local.value.some(c => c.model === config.model &&
-    c.api === config.api && c.baseUrl === config.baseUrl && c.auth === 'pi')
-  return config.auth === 'none' || (key.value ? /^[!-~]{1,2048}$/.test(key.value) : saved.value)
+  if (config.source === 'pi') return piLocated.value && discovered.value
+  return config.auth === 'none' || (key.value ? validKey.value : canReuseKey.value)
 })
 const validModel = computed(() => /^(?!-)(?!.*:\/\/)[a-zA-Z0-9_.:+/@~-]{1,200}$/.test(draft.value?.model ?? ''))
-const ready = computed(() => authorized.value && validModel.value)
+const canSaveConnection = computed(() => source.value === 'custom' && canRequest.value && (!draft.value?.model || validModel.value))
+const ready = computed(() => canRequest.value && validModel.value)
+const testSummary = computed(() => {
+  if (!checks.value.length) return discovered.value ? '仅发现 · 连接与能力待验证' : '待验证'
+  const total = checks.value.reduce((ms, c) => ms + c.ms, 0)
+  const result = failed.value ? '有测试未通过' : checks.value.length === samples.length ? '3 项通过' : '连接通过 · 能力待验证'
+  return `已实测 · ${result} · 总用时 ${aiDuration(total)}`
+})
 
 function invalidate() {
   checks.value = []
   review.value = undefined
   error.value = notice.value = ''
 }
-watch([draft, key], invalidate, { deep: true, flush: 'sync' })
-watch([() => draft.value?.baseUrl, () => draft.value?.auth, () => draft.value?.provider, source], () => {
+watch([draft, key, proxy, portText], invalidate, { deep: true, flush: 'sync' })
+watch([() => draft.value?.baseUrl, () => draft.value?.auth, source], () => {
   key.value = ''
   remote.value = undefined
-  search.value = ''
+  if (source.value !== 'pi') search.value = ''
 }, { flush: 'sync' })
-watch(key, () => { remote.value = undefined }, { flush: 'sync' })
+watch([key, proxy, portText], () => { remote.value = undefined }, { flush: 'sync' })
 
 // Discovery only inspects local paths. Never launch Pi on page entry.
 let pathRead = 0
@@ -111,9 +161,11 @@ async function loadPiPath() {
 watch(source, loadPiPath, { flush: 'sync' })
 
 function edit(config: AiConfig | null) {
-  key.value = search.value = ''
+  key.value = search.value = providerFilter.value = ''
   catalog.value = []
   remote.value = undefined
+  proxy.value = config?.proxyPort != null
+  portText.value = String(config?.proxyPort ?? defaultPort)
   draft.value = config && { ...config }
   invalidate()
 }
@@ -133,9 +185,18 @@ async function perform<T>(kind: Operation, request: () => Promise<T>, accept: (v
   } catch (reason) {
     if (current !== generation) return
     const localPi = kind === 'probe' || kind === 'catalog'
-    if (reason === 'stale' && (source.value === 'pi' || kind === 'connect' || kind === 'test')) {
-      state.value = undefined
-      edit(null)
+    if (reason === 'missing_key' && draft.value?.auth === 'bearer' && !key.value) {
+      missingBases.value.add(draft.value.baseUrl)
+      remote.value = undefined
+      invalidate()
+    } else if (reason === 'rollback_failed') {
+      // The user must revoke this key. Never offer to retry with it.
+      key.value = ''
+    } else if (reason === 'stale') {
+      if (source.value === 'pi' || kind === 'connect' || kind === 'test') {
+        state.value = undefined
+        edit(null)
+      } else invalidate()
     } else if (localPi && reason !== 'pi_empty') {
       checks.value = []
       catalog.value = []
@@ -157,11 +218,13 @@ function cancel() {
 }
 function read() {
   if (busy.value) return
+  missingBases.value.clear()
   state.value = undefined
   edit(null)
   void perform('read', readAi, status => {
     state.value = status
-    edit(status.current)
+    // Reopening settings to repair a model must never preselect a different receiver.
+    edit(status.current ?? status.connection ?? null)
   })
 }
 function leave() {
@@ -173,10 +236,13 @@ watch(() => props.visible, visible => visible ? read() : leave(), { immediate: t
 onBeforeUnmount(leave)
 
 function pick(choice: AiChoice) {
+  if (sameModel(choice, candidate.value)) return
   const { source, provider, api, auth, model, baseUrl } = choice
   draft.value = { source, provider, api, auth, model, baseUrl }
 }
 function piProvider(provider: string) {
+  providerFilter.value = provider
+  search.value = ''
   draft.value = { source: 'pi', provider, baseUrl: '', model: '', api: 'chat', auth: 'pi' }
 }
 function changePi(reset: boolean) {
@@ -193,33 +259,28 @@ function changePi(reset: boolean) {
 function probePi() {
   if (!piLocated.value) return
   void perform('probe', () => readPiInfo(true), info => {
-    if (info.source !== pi.value?.source || info.path !== pi.value?.path) {
+    if (!pi.value || info.source !== pi.value.source || info.path !== pi.value.path ||
+      (pi.value.version && info.version !== pi.value.version)) {
       catalog.value = []
       piProvider('')
-      notice.value = 'Pi 路径已变化，请重新读取 Pi 模型。'
+      notice.value = 'Pi 路径或版本已变化，请重新读取 Pi 模型。'
     }
     pi.value = info
   })
-}
-function chooseModel(id: string) {
-  if (draft.value?.source === 'custom') draft.value.model = id
-  else {
-    const choice = local.value.find(c => c.model === id)
-    if (choice) pick(choice)
-  }
 }
 function refresh() {
   if (busy.value || !piLocated.value) return
   checks.value = []
   catalog.value = []
   void perform('catalog', () => aiChoices('pi'), choices => {
-    catalog.value = choices.filter(c => c.source === 'pi' && c.auth === 'pi')
+    const current = state.value?.current ?? null
+    const rank = (c: AiChoice) => sameModel(c, current) ? 2 : c.preferred ? 1 : 0
+    catalog.value = choices.filter(c => c.source === 'pi' && c.auth === 'pi').sort((a, b) => rank(b) - rank(a))
     search.value = ''
-    const first = catalog.value.find(c => c.preferred) ?? catalog.value[0]
-    if (!first) throw 'pi_empty'
-    if (!authorized.value) {
+    if (!catalog.value.length) throw 'pi_empty'
+    if (!discovered.value) {
       const changed = !!draft.value?.model
-      piProvider(local.value[0]?.provider ?? first.provider)
+      piProvider(providers.value.has(providerFilter.value) ? providerFilter.value : '')
       if (changed) notice.value = '原模型或地址已变更，请重新选择。'
     }
   })
@@ -228,11 +289,16 @@ function select(id: AiSource | 'rules') {
   if (busy.value || id === source.value) return
   edit(null)
   if (id === 'pi') piProvider('')
-  if (id === 'custom') edit({ source: id, provider: 'custom', baseUrl: 'https://api.openai.com/v1', model: '', api: 'chat', auth: 'bearer' })
+  if (id === 'custom') {
+    const status = state.value
+    const last = [status?.connection, status?.current, status?.previous].find(c => c?.source === 'custom')
+    edit(last ?? { source: id, provider: 'custom', baseUrl: 'https://api.openai.com/v1', model: '', api: 'chat', auth: 'bearer', proxyPort: defaultPort })
+  }
 }
 function list() {
-  if (draft.value?.source !== 'custom' || !authorized.value || busy.value) return
-  const config = { ...draft.value, model: '' }
+  if (candidate.value?.source !== 'custom' || !canRequest.value || busy.value) return
+  const config = { ...candidate.value, model: '' }
+  checks.value = []
   remote.value = undefined
   void perform('list', () => listModels(config, key.value), ids => {
     search.value = ''
@@ -240,8 +306,8 @@ function list() {
   })
 }
 function test(all: boolean) {
-  if (!draft.value || !ready.value || busy.value) return
-  const config = { ...draft.value }
+  if (!candidate.value || !ready.value || busy.value) return
+  const config = { ...candidate.value }
   checks.value = []
   void perform(all ? 'test' : 'connect', () => testModel(config, key.value, all), results => { checks.value = results })
 }
@@ -253,17 +319,30 @@ function preview(action: Review) {
 function commit() {
   const action = review.value
   const status = state.value
-  if (!status || !action || busy.value || (action.kind === 'apply' && !ready.value)) return
-  const config = action.kind === 'apply' && draft.value ? { ...draft.value } : null
-  void perform('write', () => action.kind === 'forget'
-    ? forgetAi(status.revision, action.baseUrl)
-    : saveAi(status.revision, config, config?.auth === 'bearer' ? key.value : ''), result => {
+  if (!status || !action || busy.value) return
+  const config = candidate.value && { ...candidate.value }
+  const token = config?.auth === 'bearer' ? key.value : ''
+  function write(revision: number, action: Review) {
+    if (action.kind === 'forget') return forgetAi(revision, action.baseUrl)
+    if (action.kind === 'rules') return saveAi(revision, null, '')
+    if (action.kind === 'connection' && config && canSaveConnection.value) return saveAiConnection(revision, config, token)
+    if (action.kind === 'apply' && config && ready.value) return saveAi(revision, config, token)
+    throw 'invalid'
+  }
+  void perform('write', () => write(status.revision, action), result => {
     state.value = result
-    edit(result.current)
-    notice.value = action.kind === 'forget' ? '已从 Windows 凭据管理器移除密钥。' : '已更新全局选择。'
+    if (action.kind === 'forget') missingBases.value.delete(action.baseUrl)
+    else if (action.kind !== 'rules' && config && token) missingBases.value.delete(config.baseUrl)
+    if (action.kind === 'connection') {
+      edit(result.connection ?? config)
+      notice.value = '连接已保存。当前模型和网络设置未变。要启用此连接，请点「保存并使用模型」。'
+    } else {
+      edit(result.current)
+      notice.value = action.kind === 'forget' ? '已移除此地址的密钥关联。' : '已更新全局选择。'
+    }
     if (result.cleanupFailed) {
       notice.value = ''
-      error.value = (action.kind === 'forget' ? '已解除关联' : '新密钥已生效') + '，但 Windows 未能移除旧凭据。请在原服务撤销旧密钥。'
+      error.value = (action.kind === 'forget' ? '已解除关联' : '已保存新密钥') + '，但 Windows 未能移除旧凭据。请先核对密钥是否仍在使用，必要时先轮换，再到服务端撤销不再使用的密钥。'
     }
   })
 }
@@ -282,18 +361,29 @@ function commit() {
           <div class="detail">
             <template v-if="state.current">
               <strong><bdi>{{ label(state.current) }}</bdi></strong>
-              <small><bdi>{{ state.current.baseUrl }}</bdi> · {{ protocols[state.current.api] }} · {{ authLabel(state.current) }}</small>
+              <small><bdi>{{ state.current.baseUrl }}</bdi> · {{ protocols[state.current.api] }} · {{ authLabel(state.current) }} · {{ aiRoute(state.current) }}</small>
             </template>
             <strong v-else class="open">仅用规则 · AI 未启用</strong>
           </div>
+          <button v-if="state.current && !review && !sameModel(state.current, candidate)"
+            type="button" id="ai-load-current" :disabled="busy" @click="edit(state.current)">载入当前</button>
           <button v-if="state.current && !review" type="button" id="ai-disable" :disabled="busy"
             @click="preview({ kind: 'rules' })">切回仅用规则</button>
+        </div>
+        <div v-if="state.connection && !sameModel(state.connection, state.current)" class="row" id="ai-connection">
+          <span>已保存连接</span>
+          <div class="detail">
+            <bdi>{{ state.connection.model || '未选模型' }}</bdi> · 未启用
+            <small><bdi>{{ state.connection.baseUrl }}</bdi> · {{ protocols[state.connection.api] }} · {{ authLabel(state.connection) }} · {{ aiRoute(state.connection) }}</small>
+          </div>
+          <button v-if="!review && !sameModel(state.connection, candidate)" type="button" id="ai-load-connection"
+            :disabled="busy" @click="edit(state.connection)">载入连接</button>
         </div>
         <div v-if="state.previous" class="row" id="ai-previous">
           <span>上一模型</span>
           <div class="detail">
             <bdi>{{ label(state.previous) }}</bdi>
-            <small><bdi>{{ state.previous.baseUrl }}</bdi> · {{ protocols[state.previous.api] }} · {{ authLabel(state.previous) }}</small>
+            <small><bdi>{{ state.previous.baseUrl }}</bdi> · {{ protocols[state.previous.api] }} · {{ authLabel(state.previous) }} · {{ aiRoute(state.previous) }}</small>
           </div>
           <button v-if="!review" type="button" id="ai-restore" :disabled="busy" @click="edit(state.previous)">
             <Undo2 :size="14" aria-hidden="true" />选回上一个
@@ -301,31 +391,38 @@ function commit() {
         </div>
       </template>
       <p v-else-if="operation === 'read'" role="status">正在读取本机设置…</p>
+      <p v-if="notice" role="status" class="open">{{ notice }}</p>
     </div>
 
     <div v-if="state && review" class="panel" id="ai-review">
       <template v-if="review.kind === 'forget'">
-        <h2>移除这个地址的密钥？</h2>
+        <h2>移除这个地址的密钥关联？</h2>
         <code>{{ review.baseUrl }}</code>
-        <p>此操作会删除 Windows 凭据管理器中由 LapraShift 保存的密钥。使用此密钥的 OpenAI 兼容模型需要重新授权。</p>
+        <p>将解除关联并尝试删除 Windows 凭据管理器中的对应密钥。使用此密钥的模型需要重新授权。此操作不会撤销服务端密钥。</p>
       </template>
       <template v-else-if="review.kind === 'rules'">
         <h2>切回仅用规则？</h2>
         <p>监控和标签整理将停止发起新的模型请求。已保存的密钥会保留，可另行移除。</p>
       </template>
       <template v-else-if="draft">
-        <h2>确认全局模型</h2>
-        <strong><bdi>{{ label(draft) }}</bdi></strong>
-        <p><code>{{ draft.baseUrl }}</code> · {{ protocols[draft.api] }}</p>
-        <p v-if="key">将{{ saved ? '替换' : '保存' }}此地址在 Windows 凭据管理器中的密钥。共用此密钥的 OpenAI 兼容模型都会使用新密钥。</p>
+        <h2>{{ review.kind === 'connection' ? '确认保存连接' : '确认全局模型' }}</h2>
+        <strong><bdi>{{ label(draft) }}</bdi>{{ draft.model ? '' : ' · 未选模型' }}</strong>
+        <p><code>{{ draft.baseUrl }}</code> · {{ protocols[draft.api] }} · {{ route }}</p>
+        <p v-if="key">将{{ canReuseKey ? '替换' : '保存' }}此地址在 Windows 凭据管理器中的密钥。共用此密钥的 OpenAI 兼容模型都会使用新密钥。</p>
         <p v-else>{{ authLabel(draft) }}</p>
-        <p v-if="checks.some(c => c.status === 'failed')" class="error">有测试项未通过。应用后，该模型可能无法完成任务。</p>
-        <p>确认后，两项功能下次都会使用这个模型。应用设置不会发送监控数据或标签。</p>
+        <p v-if="review.kind === 'connection'">仅保存连接和候选模型，不发起请求。当前模型和网络设置保持不变。要启用此连接，请点「保存并使用模型」。</p>
+        <template v-else>
+          <p :class="{ error: failed }">{{ testSummary }}{{ failed ? '。应用后，该模型可能无法完成任务。' : '' }}</p>
+          <p>确认后，监控分析和标签整理都将使用这个模型和上方网络设置。{{ viaProxy ? '代理连接失败时不会回退到直连。' : '' }}应用设置不会发送监控数据或标签。</p>
+        </template>
+        <p v-if="review.kind === 'connection' && key && state.current?.auth === 'bearer' && state.current.baseUrl === draft.baseUrl">
+          当前模型下次请求将通过原线路（{{ aiRoute(state.current) }}）使用新密钥。
+        </p>
       </template>
       <div class="buttons">
         <button type="button" id="ai-back" :disabled="busy" @click="review = undefined; error = ''">取消</button>
         <button type="button" class="primary" id="ai-confirm" :disabled="busy" @click="commit">
-          {{ review.kind === 'forget' ? '确认移除' : review.kind === 'rules' ? '确认仅用规则' : '确认使用' }}
+          {{ review.kind === 'forget' ? '确认移除' : review.kind === 'rules' ? '确认仅用规则' : review.kind === 'connection' ? '确认保存' : '确认使用' }}
         </button>
       </div>
     </div>
@@ -384,13 +481,7 @@ function commit() {
             </button>
           </div>
           <p>请仅使用可信的 Pi 程序和配置。Pi 会按自身设置处理授权和请求，并附加日期和临时工作目录路径，路径可能含用户名。</p>
-          <label v-if="providers.length">提供方
-            <select id="ai-provider" :value="draft.provider" :disabled="busy"
-              @change="piProvider(($event.target as HTMLSelectElement).value)">
-              <option v-for="name in providers" :key="name" :value="name">{{ name }}</option>
-            </select>
-          </label>
-          <p v-else-if="draft.model">测试或应用前，请先读取 Pi 模型，核对保存的接收地址和接口是否仍然可用。</p>
+          <p v-if="!catalog.length && draft.model">测试或应用前，请先读取 Pi 模型，核对保存的接收地址和接口是否仍然可用。</p>
         </template>
         <template v-else>
           <div class="fields">
@@ -407,7 +498,7 @@ function commit() {
           <p :class="{ error: draft.baseUrl && !validAddress }">填 HTTPS 基础地址，省略密钥、查询串、操作路径和末尾斜杠。本机可用 http://127.0.0.1:端口。</p>
         </template>
 
-        <template v-if="draft.provider">
+        <template v-if="draft.provider || catalog.length">
           <div class="fields" v-if="draft.source === 'custom'">
             <label>认证方式
               <select id="ai-auth" v-model="draft.auth" :disabled="busy">
@@ -415,43 +506,80 @@ function commit() {
                 <option value="none">无需认证</option>
               </select>
             </label>
-            <label v-if="draft.auth === 'bearer'">API 密钥{{ saved ? ' · 此地址已保存' : '' }}
-              <input id="ai-key" type="password" v-model="key" :disabled="busy || !validAddress"
-                autocomplete="new-password" spellcheck="false" :placeholder="saved ? '留空使用此地址已保存的密钥' : '确认应用时保存至 Windows 凭据管理器'" />
+            <label v-if="draft.auth === 'bearer'">API 密钥{{ canReuseKey ? ' · 已关联' : '' }}
+              <input id="ai-key" type="password" v-model="key" :disabled="busy || !validAddress" aria-describedby="ai-key-hint"
+                autocomplete="new-password" spellcheck="false" :placeholder="canReuseKey ? '留空时尝试读取关联密钥' : '确认保存后存入 Windows 凭据管理器'" />
             </label>
           </div>
-          <p v-if="key && !authorized" class="error" role="alert">密钥最多 2048 个字符，不能含空白或非 ASCII 字符。</p>
+          <p v-if="draft.auth === 'bearer'" id="ai-key-hint">
+            请先核对接收地址。只填密钥本身，省略 Bearer 前缀。拉取列表和测试不会保存密钥。
+          </p>
+          <p v-if="key && !validKey" class="error" role="alert">密钥最多 2048 个字符，不能含空白或非 ASCII 字符。</p>
+          <div v-if="draft.source === 'custom'" class="connection">
+            <div class="row">
+              <div class="row" role="group" aria-label="网络连接">
+                <button type="button" id="ai-direct" :disabled="busy || loopback" :aria-pressed="!viaProxy" @click="proxy = false">直连</button>
+                <button type="button" id="ai-proxy" :disabled="busy || loopback" :aria-pressed="viaProxy" @click="proxy = true">本机代理</button>
+              </div>
+              <label v-if="viaProxy" class="port">127.0.0.1
+                <input id="ai-proxy-port" v-model="portText" inputmode="numeric" aria-label="本机代理端口"
+                  spellcheck="false" autocomplete="off" :disabled="busy" :aria-invalid="!validProxy" />
+              </label>
+              <small v-if="loopback">本机回环地址始终直连</small>
+              <small v-else-if="viaProxy">HTTP / mixed</small>
+              <button type="button" id="ai-save-connection" class="primary" :disabled="busy || !canSaveConnection"
+                @click="preview({ kind: 'connection' })"><Save :size="15" aria-hidden="true" />保存连接</button>
+            </div>
+            <p v-if="!validProxy" class="error" role="alert">请输入 1 至 65535 的代理端口号。</p>
+            <p>未选模型也能保存连接。要更改当前模型或代理，请点「保存并使用模型」。</p>
+          </div>
           <div v-if="draft.source === 'custom'" class="row">
             <label class="detail">完整模型 ID
               <input id="ai-model" v-model.trim="draft.model" :disabled="busy" autocomplete="off" spellcheck="false"
                 placeholder="手动输入，或从下方列表选择" dir="ltr" :aria-invalid="!!draft.model && !validModel" />
             </label>
-            <button type="button" id="ai-list" :disabled="busy || !authorized" @click="list">
+            <button type="button" id="ai-list" :disabled="busy || !canRequest" @click="list">
               <RefreshCw :size="14" aria-hidden="true" />拉取模型列表
             </button>
           </div>
           <p v-if="draft.model && !validModel" class="error" role="alert">请填写有效的模型 ID，最多 200 个字符，不含空格或网址。</p>
-          <p v-if="draft.source === 'custom'">拉取时直连此地址的 /models{{ draft.auth === 'bearer' ? ' 并携带密钥' : '' }}，不执行推理。列表不可用时可手填 ID。</p>
+          <p v-if="draft.source === 'custom'">拉取列表 · {{ route }}{{ viaProxy ? '，失败不会回退到直连' : '' }}。仅请求 /models{{ draft.auth === 'bearer' ? ' 并携带密钥' : '' }}，列表不可用时可手填 ID。</p>
           <div v-if="remote || catalog.length" class="picker">
             <div class="row">
-              <input type="search" id="ai-search" v-model="search" :disabled="busy" placeholder="搜索模型 ID" aria-label="搜索模型 ID" />
-              <small>{{ remote ? '服务返回' : 'Pi CLI' }} · {{ models.length }} 个匹配</small>
+              <select v-if="catalog.length" id="ai-provider" :value="providerFilter" :disabled="busy" aria-label="筛选提供方"
+                @change="piProvider(($event.target as HTMLSelectElement).value)">
+                <option value="">全部提供方（{{ providers.size }}）</option>
+                <option v-for="[name, count] in providers" :key="name" :value="name">{{ name }}（{{ count }}）</option>
+              </select>
+              <input type="search" id="ai-search" v-model="search" :disabled="busy"
+                :placeholder="remote ? '搜索模型 ID' : '搜索提供方或模型 ID'" :aria-label="remote ? '搜索模型 ID' : '搜索提供方或模型 ID'" />
+              <small role="status">{{ models.length }} / {{ remote?.length ?? catalog.length }} 个模型</small>
             </div>
             <div class="models" v-if="models.length">
-              <button v-for="id in models" :key="id" type="button" :disabled="busy"
-                :aria-pressed="draft.model === id" @click="chooseModel(id)">
-                <bdi>{{ id }}</bdi><small v-if="preferred === id">Pi 默认</small>
+              <button v-for="choice in models" :key="choice.provider + ' ' + choice.model" type="button" :disabled="busy"
+                :aria-pressed="sameModel(choice, candidate)" @click="pick(choice)">
+                <span><bdi>{{ choice.model }}</bdi><small v-if="choice.source === 'pi'"><bdi>{{ choice.provider }}</bdi>{{ choice.preferred ? ' · Pi 默认' : '' }}</small></span>
+                <small v-if="sameModel(choice, state.current)">当前</small>
               </button>
             </div>
-            <p v-else>没有匹配的模型。</p>
+            <p v-else-if="!remote?.length && !catalog.length">服务未返回可识别的模型，可手动输入完整模型 ID。</p>
+            <p v-else>没有匹配的模型。请调整搜索条件。</p>
+            <small v-if="catalog.length">Pi 列出的模型可能没有调用权限。先选模型，再用「测试连接」核对授权。</small>
           </div>
-          <div class="candidate">
-            <small>待应用模型</small>
-            <strong><bdi>{{ validModel ? label(draft) : draft.source === 'pi' ? '请从列表选择模型' : '请选择或输入模型 ID' }}</bdi></strong>
-            <small v-if="validAddress"><bdi>{{ draft.baseUrl }}</bdi> · {{ protocols[draft.api] }} · {{ key ? '使用新密钥' : authLabel(draft) }}</small>
+          <div class="candidate row">
+            <div class="detail">
+              <small>{{ candidate && sameModel(candidate, state.current) && !key ? '当前模型' : '待应用模型' }}</small>
+              <strong><bdi>{{ validModel ? label(draft) : draft.source === 'pi' ? '请从列表选择模型' : '请选择或输入模型 ID' }}</bdi></strong>
+              <small v-if="validAddress"><bdi>{{ draft.baseUrl }}</bdi> · {{ protocols[draft.api] }} · {{ key ? '使用新密钥' : authLabel(draft) }} · {{ route }}</small>
+            </div>
+            <small v-if="validModel && !sending" class="row" :class="{ error: failed, open: checks.length && !failed }">
+              <CircleAlert v-if="failed" :size="15" aria-hidden="true" />
+              <CircleCheck v-else-if="checks.length" :size="15" aria-hidden="true" />
+              {{ testSummary }}
+            </small>
           </div>
           <div class="row">
-            <p class="detail">测试{{ draft.source === 'pi' ? '通过 Pi 请求' : '直连' }}上方地址，可能计费。连接测试使用固定短句，能力测试还发送 3 个虚构页面和一组模拟指标。均不读取真实标签或监控数据。</p>
+            <p class="detail">测试 · {{ route }}，可能计费。连接测试使用固定短句，能力测试还发送 3 个虚构页面和一组模拟指标。均不读取真实标签或监控数据。</p>
             <button type="button" id="ai-connect" :disabled="busy || !ready" @click="test(false)">测试连接</button>
             <button type="button" id="ai-test" :disabled="busy || !ready" @click="test(true)">
               <Activity :size="15" aria-hidden="true" />模型能力测试
@@ -463,26 +591,32 @@ function commit() {
               <strong :class="{ open: result?.status === 'passed', error: result?.status === 'failed' }">
                 {{ outcomes[result?.status ?? 'skipped'] }}
               </strong>
-              <small v-if="result && result.status !== 'skipped'">{{ result.ms }} 毫秒</small>
+              <small v-if="result && result.status !== 'skipped'">{{ aiDuration(result.ms) }}</small>
               <p v-if="result?.reason" class="error">{{ result.reason }}</p>
             </div>
           </div>
         </template>
         <div v-if="sending" class="row" role="status">
-          <p class="detail">{{ operation === 'catalog' ? '正在读取 Pi 模型…' : operation === 'list' ? '正在拉取模型列表…' : '正在测试候选模型…' }}</p>
+          <p class="detail">{{ operation === 'catalog' ? '正在读取 Pi 模型' : operation === 'list' ? '正在拉取模型列表' : '正在测试候选模型' }} · 已等待 {{ elapsed }}</p>
           <button type="button" id="ai-stop" @click="cancel">取消请求</button>
         </div>
         <div v-else class="buttons">
           <button type="button" id="ai-reset" :disabled="busy" @click="edit(state.current)">取消</button>
-          <button type="button" class="primary" id="ai-apply" :disabled="busy || !ready" @click="preview({ kind: 'apply' })">使用此模型</button>
+          <button type="button" class="primary" id="ai-apply" :disabled="busy || !ready" @click="preview({ kind: 'apply' })">
+            {{ draft.source === 'custom' ? '保存并使用模型' : '使用此模型' }}
+          </button>
         </div>
       </div>
 
-      <details class="panel" v-if="state.savedBases.length">
-        <summary>Windows 凭据管理器 · 已保存 {{ state.savedBases.length }} 个地址的密钥</summary>
+      <details class="panel" v-if="state.savedBases.length" :open="missingBases.size > 0">
+        <summary>Windows 凭据管理器 · 已关联 {{ state.savedBases.length }} 个地址</summary>
+        <small>打开设置时仅读取地址关联，使用时才读取密钥。</small>
         <div v-for="baseUrl in state.savedBases" :key="baseUrl" class="row">
           <code class="detail">{{ baseUrl }}</code>
-          <button type="button" class="forget" :disabled="busy" @click="preview({ kind: 'forget', baseUrl })">移除密钥</button>
+          <small v-if="missingBases.has(baseUrl)" class="error">未找到密钥</small>
+          <button type="button" class="forget" :disabled="busy" @click="preview({ kind: 'forget', baseUrl })">
+            {{ missingBases.has(baseUrl) ? '移除关联' : '移除密钥' }}
+          </button>
         </div>
       </details>
     </template>
@@ -490,7 +624,6 @@ function commit() {
       <p class="error detail">{{ error }}</p>
       <button type="button" id="ai-reload" :disabled="busy" @click="read">重新读取设置</button>
     </div>
-    <p v-if="notice" role="status">{{ notice }}</p>
   </section>
 </template>
 
@@ -515,6 +648,10 @@ input, select {
   border: 1px solid var(--border); border-radius: 7px; width: 100%; min-width: 0; padding: 7px 9px;
 }
 .candidate { background: var(--wash); padding: 9px 12px; border-radius: 8px; }
+.connection { display: grid; gap: 6px; padding: 10px 12px; border-radius: 8px; background: var(--wash); }
+.port { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+#ai-proxy-port { width: 78px; }
+#ai-save-connection { margin-left: auto; }
 .pi-location {
   display: grid; gap: 7px; min-width: 0; font-size: 13px;
   background: var(--wash); padding: 12px; border-radius: 8px;
@@ -522,9 +659,12 @@ input, select {
 .pi-location > code { user-select: text; }
 .pi-location .row > span { color: var(--muted); }
 #ai-list { align-self: end; }
-#ai-search { min-width: 0; flex: 1 1 180px; font-size: 13px; }
+#ai-provider, #ai-search { min-width: 0; flex: 1 1 180px; font-size: 13px; }
+#ai-search { flex-grow: 2; }
+.candidate, .report { font-variant-numeric: tabular-nums; }
 .models { display: flex; flex-wrap: wrap; gap: 5px; max-height: 126px; overflow: auto; padding: 5px; }
 .models button { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.models button span { min-width: 0; }
 details.panel { display: block; font-size: 13px; }
 details .row { padding: 8px 0 0; }
 @media (max-width: 660px) {

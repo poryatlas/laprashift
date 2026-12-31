@@ -685,6 +685,42 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_preferences_leave_the_last_committed_version_writable() {
+        use std::process::Command;
+
+        const CHILD: &str = "LAPRASHIFT_TEST_INTERRUPTED_PREFS";
+        if let Some(folder) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(folder);
+            assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            let path = dir.join("preferences.json");
+            let mut store = Store::open(Some(path.clone()));
+            store.update(|prefs| prefs.put(saved("a", None))).unwrap();
+            // Exit with an unfinished adjacent write, before atomic replacement.
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            let mut partial = fs::File::create_new(tmp).unwrap();
+            partial.write_all(br#"{"version":"#).unwrap();
+            partial.sync_all().unwrap();
+            std::process::exit(73);
+        }
+
+        let dir = directory("interrupted");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "settings::tests::interrupted_preferences_leave_the_last_committed_version_writable"])
+            .env(CHILD, &dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73), "{output:?}");
+        let path = dir.join("preferences.json");
+        let mut store = Store::open(Some(path.clone()));
+        assert!(store.warning.is_none());
+        assert_eq!(store.prefs.entries, [saved("a", None)]);
+        store.update(|prefs| prefs.put(saved("b", None))).unwrap();
+        assert_eq!(load(&path).unwrap().entries.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn named_endpoints_upgrade_v1_only_on_use_and_commit_every_reference_together() {
         let dir = directory("upgrade");
         let path = dir.join("preferences.json");

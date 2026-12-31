@@ -6,7 +6,7 @@ mod suspend;
 pub(crate) use shortcuts::refresh_shortcuts;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
@@ -21,6 +21,7 @@ const ACTIVATE: &str = r"Local\io.github.poryatlas.laprashift.activate";
 const MAIN: &str = "main";
 const TRAY: &str = "laprashift";
 const UNAVAILABLE: &str = "tray_unavailable";
+const TRAFFIC_PAGE: &str = "流量与历史";
 
 fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain([0]).collect()
@@ -284,9 +285,9 @@ pub(crate) fn traffic_changed(app: &AppHandle, view: &traffic::View) {
             return;
         }
         let title = if view.running && view.alerts() > 0 {
-            format!("流量历史 · {} 项告警", view.alerts())
+            format!("{TRAFFIC_PAGE} · {} 项告警", view.alerts())
         } else {
-            "流量历史".into()
+            TRAFFIC_PAGE.into()
         };
         let _ = stop.1.set_text(title);
         let _ = stop.0.set_enabled(view.running);
@@ -332,18 +333,31 @@ pub(crate) fn chrome_history_changed(app: &AppHandle) {
     }
 }
 
+fn report_issue(app: &AppHandle, message: &str) {
+    if visible(app) && app.emit_to(MAIN, "quick-result", message).is_ok() {
+        return;
+    }
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        let _ = tray.set_tooltip(Some(format!("LapraShift · {message}")));
+    }
+}
+
+fn open_page(app: &AppHandle, event: &str, payload: impl serde::Serialize + Clone) {
+    // Resume the existing document before asking it to change pages. A failed
+    // restore must leave the hidden page and its unsaved inputs untouched.
+    restore(app);
+    if !visible(app) || app.emit_to(MAIN, event, payload).is_err() {
+        report_issue(app, "无法从托盘切换页面，请在主窗口选择。");
+    }
+}
+
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "show" => restore(app),
-        "diagnosis" => {
-            restore(app);
-            let _ = app.emit_to(MAIN, "open-diagnosis", ());
-        }
+        "home" | "chrome" | "journal" => open_page(app, "tray-navigate", id),
+        "diagnosis" => open_page(app, "open-diagnosis", ()),
+        "traffic" => open_page(app, "open-traffic", ()),
         "stop_quality" => quality::stop_from_tray(app),
-        "traffic" => {
-            restore(app);
-            let _ = app.emit_to(MAIN, "open-traffic", ());
-        }
         "stop_traffic" => traffic::stop_from_tray(app),
         "stop_chrome_history" => {
             chrome_history::stop(app);
@@ -360,10 +374,13 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     };
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let center = MenuItem::with_id(app, "diagnosis", "诊断中心", true, None::<&str>)?;
+    let home = MenuItem::with_id(app, "home", "首页", true, None::<&str>)?;
+    let chrome = MenuItem::with_id(app, "chrome", "Chrome 管理", true, None::<&str>)?;
+    let history = MenuItem::with_id(app, "traffic", TRAFFIC_PAGE, true, None::<&str>)?;
+    let center = MenuItem::with_id(app, "diagnosis", "质量诊断", true, None::<&str>)?;
+    let journal = MenuItem::with_id(app, "journal", "事件中心", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop_quality", "质量检测未开启", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 LapraShift", true, None::<&str>)?;
-    let history = MenuItem::with_id(app, "traffic", "流量历史", true, None::<&str>)?;
     let stop_traffic =
         MenuItem::with_id(app, "stop_traffic", "流量记录未开启", false, None::<&str>)?;
     let quick = shortcuts::create(app)?;
@@ -379,11 +396,17 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
         &[
             &show,
             &quick,
-            &center,
-            &stop,
+            &PredefinedMenuItem::separator(app)?,
+            &home,
+            &chrome,
             &history,
-            &stop_traffic,
+            &center,
+            &journal,
+            &PredefinedMenuItem::separator(app)?,
             &stop_chrome,
+            &stop_traffic,
+            &stop,
+            &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
     )?;

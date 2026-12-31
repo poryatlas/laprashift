@@ -24,6 +24,8 @@ mod restart;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod setup;
+#[cfg(windows)]
 mod t3;
 #[cfg(windows)]
 mod target;
@@ -146,6 +148,7 @@ fn build_with_context(
             ai::ai_pi_pick,
             ai::ai_choices,
             ai::ai_save,
+            ai::ai_save_connection,
             ai::ai_forget,
             ai::ai_exchange,
             ai::ai_cancel,
@@ -153,6 +156,10 @@ fn build_with_context(
             chrome_memory::history::chrome_history,
             chrome_memory::history::chrome_history_control,
             chrome::chrome_status,
+            chrome::chrome_schedule,
+            chrome::chrome_schedule_status,
+            chrome::chrome_schedule_preview,
+            setup::setup_discover,
             chrome::chrome_link,
             chrome::chrome_registration,
             chrome::chrome_action,

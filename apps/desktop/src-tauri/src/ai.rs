@@ -5,9 +5,11 @@ mod protocol;
 mod tests;
 mod transport;
 mod vault;
+use lapra_core::credentials::{Cleanup, CredentialStore, Entry};
 use protocol::Exchange;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -35,12 +37,19 @@ pub(crate) struct Config {
     api: String,
     model: String,
     auth: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_port: Option<u16>,
 }
 impl Config {
     fn validate(&self, listing: bool) -> Result<()> {
-        transport::validate_base(&self.base_url)?;
+        transport::validate_proxy(&self.base_url, self.proxy_port)?;
         let valid = match self.source.as_str() {
-            "pi" => self.auth == "pi" && identifier(&self.provider) && !listing,
+            "pi" => {
+                self.auth == "pi"
+                    && identifier(&self.provider)
+                    && !listing
+                    && self.proxy_port.is_none()
+            }
             "custom" => {
                 self.provider == "custom" && matches!(self.auth.as_str(), "none" | "bearer")
             }
@@ -65,6 +74,8 @@ struct Preferences {
     approved_pi: Option<PathBuf>,
     current: Option<Config>,
     previous: Option<Config>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connection: Option<Config>,
     credentials: BTreeMap<String, u64>,
 }
 impl Default for Preferences {
@@ -75,6 +86,7 @@ impl Default for Preferences {
             approved_pi: None,
             current: None,
             previous: None,
+            connection: None,
             credentials: BTreeMap::new(),
         }
     }
@@ -85,6 +97,7 @@ pub(crate) struct Status {
     revision: u64,
     current: Option<Config>,
     previous: Option<Config>,
+    connection: Option<Config>,
     saved_bases: Vec<String>,
     cleanup_failed: bool,
 }
@@ -112,9 +125,12 @@ impl Preferences {
         let p: Self = serde_json::from_slice(&bytes).map_err(|_| STORAGE)?;
         if !(1..9_007_199_254_740_991).contains(&p.revision)
             || p.credentials.len() > 32
-            || p.credentials
-                .keys()
-                .any(|b| transport::validate_base(b).is_err())
+            || p.credentials.iter().any(|(base, id)| {
+                *id == 0 || *id > p.revision || transport::validate_base(base).is_err()
+            })
+            || p.connection
+                .as_ref()
+                .is_some_and(|c| c.source != "custom" || c.validate(true).is_err())
             || p.current
                 .iter()
                 .chain(p.previous.iter())
@@ -129,6 +145,7 @@ impl Preferences {
             revision: self.revision,
             current: self.current,
             previous: self.previous,
+            connection: self.connection,
             saved_bases: self.credentials.into_keys().collect(),
             cleanup_failed: false,
         }
@@ -141,7 +158,10 @@ impl Preferences {
     }
     fn write(&self, path: &Path) -> Result<()> {
         let data = serde_json::to_vec(self).map_err(|_| STORAGE)?;
-        if data.len() > 65536 || self.credentials.len() > 32 {
+        if data.len() > 65536
+            || self.credentials.len() > 32
+            || self.revision >= 9_007_199_254_740_991
+        {
             return Err(STORAGE);
         }
         std::fs::create_dir_all(path.parent().ok_or(STORAGE)?).map_err(|_| STORAGE)?;
@@ -159,7 +179,7 @@ impl Preferences {
         }
         Ok(())
     }
-    fn key(&self, config: &Config, key: &str) -> Result<Option<String>> {
+    fn key<'a>(&self, config: &Config, key: &'a str) -> Result<Option<Cow<'a, str>>> {
         if config.auth != "bearer" {
             if !key.is_empty() {
                 return Err("invalid");
@@ -171,51 +191,90 @@ impl Preferences {
                 .credentials
                 .get(&config.base_url)
                 .ok_or("missing_key")?;
-            return vault::get(&config.base_url, id).map(Some);
+            return vault::SystemStore
+                .read(Entry {
+                    address: &config.base_url,
+                    version: id,
+                })
+                .map(|value| Some(Cow::Owned(value)))
+                .map_err(|err| err.code());
         }
         if key.len() > 2048 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("invalid");
         }
-        Ok(Some(key.to_owned()))
+        Ok(Some(Cow::Borrowed(key)))
     }
     fn apply(
-        mut self,
+        self,
         path: &Path,
         revision: u64,
         config: Option<Config>,
         key: &str,
     ) -> Result<Status> {
+        self.persist(path, revision, config, key, true)
+    }
+    fn persist(
+        mut self,
+        path: &Path,
+        revision: u64,
+        config: Option<Config>,
+        key: &str,
+        activate: bool,
+    ) -> Result<Status> {
         self.check(revision)?;
+        if !activate && config.as_ref().is_none_or(|c| c.source != "custom") {
+            return Err("invalid");
+        }
         let mut pending = None;
         self.revision += 1;
         if let Some(c) = &config {
-            c.validate(false)?;
+            c.validate(!activate)?;
             self.key(c, key)?;
+            if c.source == "custom" {
+                self.connection = Some(c.clone());
+            }
             if !key.is_empty() {
                 let base = c.base_url.clone();
                 let old = self.credentials.insert(base.clone(), self.revision);
-                vault::put(&base, self.revision, key)?;
+                if self.credentials.len() > 32 {
+                    return Err(STORAGE);
+                }
                 pending = Some((base, old));
             }
         } else if !key.is_empty() {
             return Err("invalid");
         }
-        if self.current != config {
+        if activate && self.current != config {
             self.previous = self.current.take();
             self.current = config;
         }
-        let commit = self.write(path);
-        let mut cleanup_failed = false;
-        if let Some((base, old)) = pending {
-            if commit.is_err() {
-                let _ = vault::remove(&base, self.revision);
-            } else if let Some(id) = old {
-                cleanup_failed = vault::remove(&base, id).is_err()
+        let cleanup = match pending {
+            Some((base, old)) => Entry {
+                address: &base,
+                version: self.revision,
             }
-        }
-        commit?;
+            .replace(&vault::SystemStore, old, key, || self.write(path))?,
+            None => {
+                self.write(path)?;
+                Cleanup::Complete
+            }
+        };
         Ok(Status {
-            cleanup_failed,
+            cleanup_failed: cleanup == Cleanup::Failed,
+            ..self.status()
+        })
+    }
+    fn forget(mut self, path: &Path, revision: u64, base: &str) -> Result<Status> {
+        self.check(revision)?;
+        let version = self.credentials.remove(base).ok_or("stale")?;
+        self.revision += 1;
+        let cleanup = Entry {
+            address: base,
+            version,
+        }
+        .forget(&vault::SystemStore, || self.write(path))?;
+        Ok(Status {
+            cleanup_failed: cleanup == Cleanup::Failed,
             ..self.status()
         })
     }
@@ -410,6 +469,26 @@ pub(crate) fn ai_save(
     }
     prefs.apply(file, revision, config, &key)
 }
+// Saving a receiver before model discovery must never require a network
+// request or replace the globally selected model or its rollback entry.
+#[tauri::command]
+pub(crate) fn ai_save_connection(
+    window: WebviewWindow,
+    revision: u64,
+    config: Config,
+    key: String,
+) -> Result<Status> {
+    if !visible(&window) {
+        return Err("hidden");
+    }
+    let service = window.state::<Service>();
+    let lock = service.job.lock().map_err(|_| "busy")?;
+    if lock.is_some() {
+        return Err("busy");
+    }
+    let file = path(&service)?;
+    Preferences::read(file)?.persist(file, revision, Some(config), &key, false)
+}
 #[tauri::command]
 pub(crate) fn ai_forget(window: WebviewWindow, revision: u64, base_url: String) -> Result<Status> {
     if !visible(&window) {
@@ -421,15 +500,7 @@ pub(crate) fn ai_forget(window: WebviewWindow, revision: u64, base_url: String) 
         return Err("busy");
     }
     let file = path(&service)?;
-    let mut prefs = Preferences::read(file)?;
-    prefs.check(revision)?;
-    let id = prefs.credentials.remove(&base_url).ok_or("stale")?;
-    prefs.revision += 1;
-    prefs.write(file)?;
-    Ok(Status {
-        cleanup_failed: vault::remove(&base_url, id).is_err(),
-        ..prefs.status()
-    })
+    Preferences::read(file)?.forget(file, revision, &base_url)
 }
 #[tauri::command]
 pub(crate) fn ai_cancel(window: WebviewWindow, ticket: String) -> Result<()> {
@@ -568,7 +639,14 @@ fn exchange(prefs: &Preferences, r: &Exchange, active: &dyn Fn() -> bool) -> Res
         return Ok(Value::String(answer));
     }
     let api = if body.is_none() { "models" } else { &c.api };
-    let response = transport::request(&c.base_url, api, key.as_deref(), body.as_ref(), active)?;
+    let response = transport::request(
+        &c.base_url,
+        api,
+        key.as_deref(),
+        body.as_ref(),
+        c.proxy_port,
+        active,
+    )?;
     protocol::extract(api, &response)
 }
 #[tauri::command]

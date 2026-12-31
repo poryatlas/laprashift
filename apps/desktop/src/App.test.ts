@@ -19,6 +19,8 @@ const remove = vi.fn()
 const pin = vi.fn()
 const sample = vi.fn()
 const hide = vi.fn()
+const scheduleStatus = vi.fn()
+const scheduleChange = vi.fn()
 const empty = { version: 1, entries: [], resident: true, trayAvailable: true, warning: null }
 const file: Target = {
   id: 11, path: 'C:\\中文 目录\\应用.exe', name: '应用.exe',
@@ -79,7 +81,11 @@ beforeEach(() => {
   pin.mockReset().mockResolvedValue(empty)
   sample.mockReset().mockRejectedValue('check_failed')
   hide.mockReset().mockResolvedValue(null)
+  scheduleStatus.mockReset().mockResolvedValue(null)
+  scheduleChange.mockReset().mockResolvedValue(null)
   mockIPC((command, args) => {
+    if (command === 'chrome_schedule_status') return scheduleStatus()
+    if (command === 'chrome_schedule') return scheduleChange(args)
     if (command === 'read_preferences') return preferences()
     if (command === 'quality_status') return { revision: 0, current: null }
     if (command === 'traffic_status') return { revision: 0, running: false, stopping: false }
@@ -88,7 +94,7 @@ beforeEach(() => {
     if (command === 'save_preference') return save(args)
     if (command === 'remove_preference') return remove(args)
     if (command === 'select_saved') return select(args)
-    if (command === 'sample_target') return sample(args)
+    if (command === 'sample_target' || command === 'sample_saved') return sample(args)
     if (command === 'hide_to_tray') return hide()
     if (command === 'preview_chromium') return preview(args)
     if (command === 'check_port') return check(args)
@@ -107,6 +113,138 @@ afterEach(() => {
 // Vitest runs afterEach hooks in reverse order. Unmount while the mocked
 // event plugin is still installed, so every component can unsubscribe.
 enableAutoUnmount(afterEach)
+
+it('opens on the dashboard without discovery, preserves guide steps and remembers dismissal', async () => {
+  localStorage.removeItem('laprashift.guide.v1')
+  const app = mount(App)
+  await flushPromises()
+  expect(app.get('#home-page').attributes('aria-pressed')).toBe('true')
+  expect(app.get('#page-title').text()).toBe('首页')
+  await app.get('#start-guide').trigger('click')
+  await app.get('#setup-next').trigger('click')
+  await app.get('#setup-launch').trigger('click')
+  expect(app.get('#launch-page').attributes('aria-pressed')).toBe('true')
+  await app.get('#resume-guide').trigger('click')
+  expect(app.get('#setup-launch').isVisible()).toBe(true)
+  await app.get('#setup-skip').trigger('click')
+  expect(app.find('#start-guide').exists()).toBe(false)
+  expect(check).not.toHaveBeenCalled()
+  expect(select).not.toHaveBeenCalled()
+  app.unmount()
+  const reopened = mount(App)
+  await flushPromises()
+  expect(reopened.find('#start-guide').exists()).toBe(false)
+  await reopened.get('#settings-page').trigger('click')
+  await reopened.get('#reopen-guide').trigger('click')
+  expect(reopened.get('#setup-detect').isVisible()).toBe(true)
+  localStorage.removeItem('laprashift.guide.v1')
+})
+
+it('moves keyboard focus to the application picker when skipping the welcome prompt', async () => {
+  localStorage.removeItem('laprashift.guide.v1')
+  try {
+    const app = mount(App, { attachTo: document.body })
+    const skip = app.get<HTMLButtonElement>('#skip-guide')
+    skip.element.focus()
+    await skip.trigger('click')
+    await flushPromises()
+    const choose = app.get('.dashboard .links .primary')
+    expect(choose.text()).toContain('选择应用')
+    expect(document.activeElement).toBe(choose.element)
+    expect(select).not.toHaveBeenCalled()
+  } finally {
+    localStorage.removeItem('laprashift.guide.v1')
+  }
+})
+
+it('opens a dashboard favorite for review without submitting a launch', async () => {
+  const entry = { key: 'test', port: 10808, path: discord.path }
+  preferences.mockResolvedValueOnce({ ...empty, entries: [entry] })
+  select.mockResolvedValueOnce({ ...discord, binding: 'test' })
+  const app = mount(App)
+  await flushPromises()
+  expect(app.get('.dashboard .quick').text()).toContain('10808')
+  await app.get('.dashboard .quick').trigger('click')
+  await flushPromises()
+  expect(select).toHaveBeenCalledExactlyOnceWith({ key: 'test' })
+  expect(app.get('#launch-page').attributes('aria-pressed')).toBe('true')
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('clears an earlier draft when reselecting a changed favorite from the dashboard', async () => {
+  const entry = { key: 'old', path: discord.path, port: 10808 }
+  preferences.mockResolvedValueOnce({ ...empty, entries: [entry] })
+  sample.mockResolvedValueOnce([{ key: 'old', error: 'saved_changed', sample: null }])
+  const app = mount(App)
+  await flushPromises()
+  await app.get('#launch-page').trigger('click')
+  await app.get('#t3').trigger('click')
+  await flushPromises()
+  expect(app.find('.identity').exists()).toBe(true)
+  await app.get('#home-page').trigger('click')
+  await app.get('#home-refresh').trigger('click')
+  await flushPromises()
+  await app.get('.dashboard .quick').trigger('click')
+  expect(app.get('#page-title').text()).toBe('启动与检查')
+  expect(app.find('.identity').exists()).toBe(false)
+  expect(app.get('.workspace [role="alert"]').text()).toContain('已移位')
+  expect(select).toHaveBeenCalledTimes(1)
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('keeps the shared-host choice when opening quality from a dashboard snapshot', async () => {
+  const entry = { key: 'shared', skydive: true, path: codex.path, port: 10809 }
+  preferences.mockResolvedValueOnce({ ...empty, entries: [entry] })
+  sample.mockResolvedValueOnce([{ key: entry.key, error: null, sample: {
+    at: 1700000000000, processes: 1, ports: [], tcpConnections: 0, workingSet: 1000,
+  } }])
+  const app = mount(App)
+  await flushPromises()
+  await app.get('#home-refresh').trigger('click')
+  await flushPromises()
+  await app.get('.home-diagnose').trigger('click')
+  const selected = app.get<HTMLSelectElement>('.compare select').element
+  expect(selected.value).toBe(entry.key)
+  expect(selected.selectedOptions[0].text).toContain('Skydive')
+  expect(app.get<HTMLInputElement>('#quality-port').element.value).toBe('10809')
+  expect(check).not.toHaveBeenCalled()
+})
+
+it('treats a hidden native window as paused while waiting for the visibility event', async () => {
+  scheduleStatus.mockRejectedValueOnce('hidden')
+  const app = mount(App)
+  await flushPromises()
+  expect(app.find('.quality-notice').exists()).toBe(false)
+  await emit('launcher-visibility', false)
+  await flushPromises()
+  scheduleStatus.mockRejectedValueOnce('unavailable')
+  await emit('launcher-visibility', true)
+  await flushPromises()
+  expect(app.text()).toContain('定时整理状态未知')
+})
+
+it('stops only the current schedule and does not poll hidden windows or idle pages', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    scheduleStatus.mockResolvedValueOnce(5).mockResolvedValueOnce(6)
+    const app = mount(App)
+    await flushPromises()
+    await app.get('#launch-page').trigger('click')
+    await emit('launcher-visibility', false)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(scheduleStatus).toHaveBeenCalledTimes(1)
+    await emit('launcher-visibility', true)
+    await flushPromises()
+    await app.get('#stop-schedule-background').trigger('click')
+    await flushPromises()
+    expect(scheduleChange).toHaveBeenCalledExactlyOnceWith({ change: { kind: 'stop', token: 6 } })
+    expect(app.find('#stop-schedule-background').exists()).toBe(false)
+    scheduleStatus.mockClear()
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(scheduleStatus).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+})
 
 it('changes next launch while leaving a running app and its observation untouched', async () => {
   const entry = { key: 'match', path: discord.path, port: 10809 }
@@ -251,6 +389,26 @@ function pending<T>() {
   const promise = new Promise<T>(finish => { resolve = finish })
   return { promise, resolve }
 }
+
+it('handles only known tray destinations and never replays a blocked navigation', async () => {
+  const app = mount(App)
+  await flushPromises()
+  await emit('tray-navigate', 'launch')
+  expect(app.get('#page-title').text()).toBe('首页')
+  await app.get('#launch-page').trigger('click')
+  const picker = pending<null>()
+  select.mockReturnValueOnce(picker.promise)
+  await app.get('#file').trigger('click')
+  await emit('tray-navigate', 'home')
+  expect(app.text()).toContain('重新选择托盘菜单')
+  picker.resolve(null)
+  await flushPromises()
+  expect(app.get('#page-title').text()).toBe('启动与检查')
+  expect(app.text()).not.toContain('重新选择托盘菜单')
+  await emit('tray-navigate', 'home')
+  expect(app.get('#page-title').text()).toBe('首页')
+  expect(submit).not.toHaveBeenCalled()
+})
 
 it('loads only preferences at startup without inspecting any program or port', async () => {
   const app = mount(App)

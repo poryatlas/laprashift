@@ -121,13 +121,72 @@ fn provider_errors_only_expose_stable_categories() {
         json!({"role":"assistant","provider":c.provider,"model":c.model,"stopReason":"error"});
     for (raw, code) in [
         ("401 Invalid authorization private-detail", "pi_auth"),
+        ("401 Access denied", "pi_auth"),
+        ("403 You do not have access to this model", "pi_auth"),
+        ("403 Permission denied", "pi_auth"),
+        ("401 401 Invalid token", "pi_auth"),
+        ("Provider error (403): private-detail", "pi_auth"),
+        ("HTTP/2 401", "pi_auth"),
+        ("403: private-detail", "pi_auth"),
+        ("authentication_error", "pi_auth"),
+        ("Authentication failed", "pi_auth"),
+        ("invalid_api_key", "pi_auth"),
+        ("No API key found for provider fixture", "pi_auth"),
+        ("Invalid_request_error", "invalid"),
+        ("HTTP 422: private-detail", "invalid"),
+        ("HTTP/1.1 404", "not_found"),
         ("429 overloaded", "rate"),
+        ("insufficient_quota", "rate"),
+        ("response status code: 503", "server"),
+        ("Connection timed out after 500 ms", "timeout"),
+        ("HTTP 504", "timeout"),
+        ("401 ms timeout; HTTP status: 503", "server"),
         ("fetch failed", "network"),
+        ("connect ECONNREFUSED 127.0.0.1:4010", "network"),
+        ("private-401-request-id", "pi"),
         ("private service detail", "pi"),
     ] {
         message["errorMessage"] = json!(raw);
         assert_eq!(answer(&message, &c), Err(code));
     }
+    message["errorMessage"] = json!({"status":429,"code":401,"message":"HTTP 401"});
+    assert_eq!(answer(&message, &c), Err("rate"));
+    message["errorMessage"] = json!({"statusCode":"401","message":"HTTP 503"});
+    assert_eq!(answer(&message, &c), Err("pi_auth"));
+    message["errorMessage"] = json!({"code":"model_not_found","message":"private-detail"});
+    assert_eq!(answer(&message, &c), Err("not_found"));
+    message["provider"] = "another".into();
+    assert_eq!(answer(&message, &c), Err("stale"));
+}
+
+#[test]
+fn durations_and_provider_ids_are_not_http_statuses() {
+    for (raw, expected) in [
+        ("connection timed out (401 ms)", "timeout"),
+        ("401 ms timeout", "timeout"),
+        ("JSON contains an invalid token", "pi"),
+        ("403.5 seconds timeout", "timeout"),
+        ("authentication service unavailable", "server"),
+        ("authentication endpoint connection failed", "network"),
+        ("request ID (401)", "pi"),
+        ("401-request-id", "pi"),
+        ("error 403", "pi"),
+        ("error code: 401", "pi"),
+        ("response 401 ms timeout", "timeout"),
+        ("connect ECONNREFUSED 127.0.0.1:401", "network"),
+    ] {
+        assert_eq!(provider_error(&json!(raw)), expected, "{raw}");
+    }
+    for code in [json!(401), json!("403")] {
+        assert_eq!(
+            provider_error(&json!({"code":code,"message":"service unavailable"})),
+            "server"
+        );
+    }
+    assert_eq!(
+        provider_error(&json!({"type":"authentication_error"})),
+        "pi_auth"
+    );
 }
 
 #[test]

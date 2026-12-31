@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ChromeCenter from './ChromeCenter.vue'
 import ChromeMemory from './ChromeMemory.vue'
 import * as ai from './ai'
-import type { ChromeStatus, ChromeTab, OrganizerEntry, Profile, ProtectionRule } from './chrome'
+import type { ChromeSchedule, ChromeStatus, ChromeTab, OrganizerEntry, Profile, ProtectionRule } from './chrome'
 
 const tab: ChromeTab = {
   id: 1, title: '项目文档', host: 'docs.example', active: false, pinned: false, audible: false,
@@ -749,6 +749,125 @@ it('drops prior selections when search, window or profile changes', async () => 
   expect(run).not.toHaveBeenCalled()
 })
 
+it('filters aliases without switching and drops the old review even with overlapping window, tab and revision IDs', async () => {
+  const personal = { ...other, alias: 'Ｐｒｉｖａｔｅ', revision: work.revision, tabsEnabled: true,
+    windows: [{ id: 32, focused: true, tabs: [{ ...tab, title: '私人文档' }] }] }
+  read.mockResolvedValue({ ...snapshot, profiles: [work, personal] })
+  const panel = await open()
+  expect(panel.get('.profiles button').text()).toContain('2 窗 · 7 页')
+  await panel.get('#chrome-tabs').trigger('click')
+  await panel.get('[aria-label="搜索标签"]').setValue('项目')
+  await panel.get('.list-head button').trigger('click')
+  await panel.get('#group-tabs').trigger('click')
+  const confirm = panel.get('#confirm-chrome')
+  await panel.get('#chrome-profile-search').setValue('无结果')
+  expect(panel.findAll('.profiles button')).toHaveLength(0)
+  expect(panel.get('.identity-line').text()).toContain('工作')
+  await panel.get('#chrome-profile-search').setValue(' private ')
+  expect(panel.findAll('.profiles button')).toHaveLength(1)
+  expect(panel.get('.review').text()).toContain('项目文档')
+  await panel.get('.profiles button').trigger('click')
+  expect(panel.findAll('.profiles button')).toHaveLength(2)
+  expect(panel.find('.review').exists()).toBe(false)
+  expect(panel.get<HTMLInputElement>('[aria-label="搜索标签"]').element.value).toBe('')
+  expect(panel.get('.list-head').text()).toContain('已选 0')
+  expect(panel.get('.tab').text()).toContain('私人文档')
+  await confirm.trigger('click')
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('remembers the window per live session and forgets closed windows and hidden visits', async () => {
+  const panel = await open()
+  await panel.get('#chrome-tabs').trigger('click')
+  await panel.get('[aria-label="选择普通窗口"]').setValue('31')
+  const switchTo = (index: number) => panel.findAll('.profiles button')[index].trigger('click')
+  await switchTo(1)
+  await switchTo(0)
+  expect(panel.get('.tab').text()).toContain('另一窗口')
+  await panel.setProps({ visible: false })
+  await panel.setProps({ visible: true })
+  await flushPromises()
+  expect(panel.get('.tab').text()).toContain('项目文档')
+  await panel.get('[aria-label="选择普通窗口"]').setValue('31')
+  await switchTo(1)
+  read.mockResolvedValueOnce({ ...snapshot, profiles: [{ ...work, revision: 6, windows: [work.windows[1]] }, other] })
+  await advance()
+  await advance()
+  await switchTo(0)
+  expect(panel.get('.tab').text()).toContain('项目文档')
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('searches authorized windows locally, keeps their numbering and opens only the matching pages in one window', async () => {
+  const panel = await open()
+  const search = panel.get('#chrome-window-search')
+  await search.setValue('无此页')
+  expect(panel.find('.window-row').exists()).toBe(false)
+  expect(panel.text()).toContain('没有匹配的标签页')
+  await search.setValue('ＤＯＣＳ.example　项目')
+  expect(panel.findAll('.window-row')).toHaveLength(1)
+  expect(panel.get('.window-row').text()).toContain('匹配 2 / 6 页')
+  await panel.get('[aria-label="查看窗口 2的标签"]').trigger('click')
+  expect(panel.findAll('.tab')).toHaveLength(2)
+  expect(panel.get('[aria-label="搜索标签"]').element).toHaveProperty('value', 'ＤＯＣＳ.example　项目')
+  await panel.get('.list-head button').trigger('click')
+  expect(panel.get('.list-head').text()).toContain('已选 2')
+  await panel.get('#clear-tab-filters').trigger('click')
+  expect(panel.findAll('.tab')).toHaveLength(6)
+  expect(panel.get('.list-head').text()).toContain('已选 0')
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('keeps unauthorized windows out of searches and clears queries when changing profiles', async () => {
+  const panel = await open()
+  await panel.get('#chrome-window-search').setValue('项目')
+  await panel.findAll('.profiles button')[1].trigger('click')
+  expect(panel.find('#chrome-window-search').exists()).toBe(false)
+  expect(panel.get('.window-row').text()).toContain('未授权标签管理')
+  expect(panel.get('.window-row').text()).not.toContain('0 个标签页')
+  await panel.findAll('.profiles button')[0].trigger('click')
+  expect(panel.get<HTMLInputElement>('#chrome-window-search').element.value).toBe('')
+  expect(panel.findAll('.window-row')).toHaveLength(2)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('offers connection help without permission and creates a window only for the selected authorized empty profile', async () => {
+  read.mockResolvedValue({ ...snapshot, profiles: [other, { ...work, windows: [] }] })
+  const panel = await open()
+  await panel.get('#chrome-tabs').trigger('click')
+  await panel.get('.columns .card button').trigger('click')
+  expect(panel.get('#chrome-connect').attributes('aria-pressed')).toBe('true')
+  expect(run).not.toHaveBeenCalled()
+  await panel.get('#chrome-tabs').trigger('click')
+  await panel.findAll('.profiles button')[1].trigger('click')
+  expect(panel.text()).toContain('当前资料暂无普通窗口')
+  await panel.get('.columns .card button').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_action', {
+    action: { kind: 'newWindow', session: work.session, revision: work.revision },
+  })
+})
+
+it('filters active, pinned and audible pages, retaining their original position and grouping restrictions', async () => {
+  const windows = structuredClone(work.windows)
+  windows[1].tabs[0].audible = true
+  read.mockResolvedValue({ ...snapshot, profiles: [{ ...work, windows }] })
+  const panel = await open()
+  await panel.get('#chrome-tabs').trigger('click')
+  const filter = panel.get('[aria-label="标签状态"]')
+  for (const [state, position] of [['active', 2], ['pinned', 4], ['audible', 1]]) {
+    await filter.setValue(state)
+    expect(panel.findAll('.tab')).toHaveLength(1)
+    expect(panel.get('.tab').text()).toContain('第 ' + position + ' 页')
+    expect(panel.get<HTMLInputElement>('.tab input').element.disabled).toBe(state !== 'active')
+  }
+  await panel.get('[aria-label="搜索标签"]').setValue('固定页')
+  expect(panel.find('.tab').exists()).toBe(false)
+  await panel.get('#clear-tab-filters').trigger('click')
+  expect(panel.findAll('.tab')).toHaveLength(6)
+  expect(run).not.toHaveBeenCalled()
+})
+
 it('requires distinct confirmation for closing, discarding and moving a single page', async () => {
   const panel = await open()
   await panel.get('#chrome-tabs').trigger('click')
@@ -758,6 +877,10 @@ it('requires distinct confirmation for closing, discarding and moving a single p
     await panel.get('[aria-label="管理项目文档"]').trigger('click')
     await panel.findAll('.manage button').find(item => item.text() === button)!.trigger('click')
     expect(panel.get('.review').text()).toContain('项目文档')
+    if (kind === 'moveTab') {
+      expect(panel.get('.review').text()).toContain('移入窗口 1 · 现有 1 页')
+      expect(panel.get('.review').text()).toContain('另一窗口')
+    }
     expect(run).not.toHaveBeenCalled()
     await panel.get('#confirm-chrome').trigger('click')
     await flushPromises()
@@ -809,6 +932,75 @@ it('clears private rows on failed reads and ignores a late response after hiding
   expect(vi.getTimerCount()).toBe(0)
 })
 
+async function interruptProfiles(panel: Awaited<ReturnType<typeof open>>, reason: string) {
+  if (reason === 'hidden') {
+    await panel.setProps({ visible: false })
+  } else {
+    if (reason === 'empty') read.mockResolvedValueOnce({ ...snapshot, profiles: [] })
+    else read.mockRejectedValueOnce('temporary')
+    await advance()
+  }
+  expect(panel.find('.profiles').exists()).toBe(false)
+  expect(panel.find('.review').exists()).toBe(false)
+  expect(panel.text()).not.toContain('另一窗口')
+  if (reason === 'hidden') {
+    await panel.setProps({ visible: true })
+    await flushPromises()
+  } else await advance()
+}
+
+it.each(['read failure', 'hidden'])('restores only the selected session after %s and rejects stale confirmations', async reason => {
+  const personal = { ...other, tabsEnabled: true, windows: work.windows }
+  read.mockResolvedValue({ ...snapshot, profiles: [work, personal] })
+  const panel = await open()
+  await panel.findAll('.profiles button')[1].trigger('click')
+  await panel.get('#chrome-tabs').trigger('click')
+  await panel.get('[aria-label="选择普通窗口"]').setValue('31')
+  await panel.get('[aria-label="搜索标签"]').setValue('另一窗口')
+  await panel.get('.tab input').setValue(true)
+  await panel.get('#chrome-profile-search').setValue('个人')
+  await panel.findAll('.identity-line button')[1].trigger('click')
+  const staleConfirm = panel.get('#confirm-chrome')
+  await interruptProfiles(panel, reason)
+  expect(panel.get('.identity-line h2').text()).toBe('个人')
+  expect(panel.get('[aria-label="选择普通窗口"]').element).toHaveProperty('value', '32')
+  expect(panel.get('[aria-label="搜索标签"]').element).toHaveProperty('value', '')
+  expect(panel.get('#chrome-profile-search').element).toHaveProperty('value', '')
+  expect(panel.get('.list-head').text()).toContain('已选 0')
+  expect(panel.find('.review').exists()).toBe(false)
+  await panel.findAll('.identity-line button')[1].trigger('click')
+  await staleConfirm.trigger('click')
+  expect(run).not.toHaveBeenCalled()
+  await panel.get('.review').trigger('keydown', { key: 'Escape' })
+  await panel.get('#chrome-windows').trigger('click')
+  await panel.get('.list-head button').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_action', {
+    action: { kind: 'newWindow', session: other.session, revision: other.revision },
+  })
+})
+
+it.each(['read failure', 'hidden', 'empty'])('requires an explicit choice if the original session disappeared after %s', async reason => {
+  const panel = await open()
+  await panel.findAll('.profiles button')[1].trigger('click')
+  await panel.findAll('.identity-line button')[1].trigger('click')
+  const staleConfirm = panel.get('#confirm-chrome')
+  const replacement = { ...other, session: 55 }
+  read.mockResolvedValue({ ...snapshot, profiles: [work, replacement] })
+  await interruptProfiles(panel, reason)
+  expect(panel.text()).toContain('所选资料已断开')
+  expect(panel.find('.profiles [aria-pressed="true"]').exists()).toBe(false)
+  expect(panel.find('.list-head').exists()).toBe(false)
+  await staleConfirm.trigger('click')
+  expect(run).not.toHaveBeenCalled()
+  await panel.findAll('.profiles button')[1].trigger('click')
+  await panel.get('.list-head button').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_action', {
+    action: { kind: 'newWindow', session: replacement.session, revision: replacement.revision },
+  })
+})
+
 it('stops polling immediately when the native window is hidden before the visibility event', async () => {
   const panel = await open()
   read.mockRejectedValueOnce('hidden')
@@ -836,6 +1028,133 @@ function organizerSnapshot() {
     { ...work, windows: [work.windows[0], { ...work.windows[1], tabs }] }, other,
   ] }
 }
+
+function scheduled() {
+  const state = organizerSnapshot()
+  const at = Date.now()
+  const schedule: ChromeSchedule = {
+    token: 106, options: { session: 41, windowId: 32, group: true, duplicates: true, idleMinutes: 120, intervalMinutes: 30 },
+    running: false, lastAt: at, reviewAt: at, nextAt: at + 30 * 60_000, result: 'review', count: 0,
+    review: [
+      { kind: 'closeDuplicates', revision: 5, windowId: 32, tabIds: [1, 2], keepTabId: 3 },
+      { kind: 'discardIdle', revision: 5, windowId: 32, tabIds: [4], idleMinutes: 120 },
+    ],
+  }
+  const profile: Profile = { ...state.profiles[0], organizer: { history: [], rules: [] } }
+  return { ...state, profiles: [profile, other], schedule }
+}
+
+it('keeps a completed group visible when the reply arrives after a clock jump', async () => {
+  const state = scheduled()
+  read.mockResolvedValue({ ...state, schedule: {
+    ...state.schedule, nextAt: null, result: 'clock', count: 2, reviewAt: null, review: [],
+  } })
+  const panel = await open()
+  await panel.get('#chrome-schedule').trigger('click')
+  expect(panel.get('.schedule').text()).toContain('已分组 2 页 · 系统时间发生变化或唤醒延迟')
+  expect(panel.get('.schedule').text()).toContain('定时整理已暂停')
+  expect(panel.find('#schedule-recheck').exists()).toBe(false)
+})
+
+it('requires a preview token and explicit grouping consent, reports schedule changes without a new Chrome revision', async () => {
+  const state = scheduled()
+  read.mockResolvedValue({ ...state, schedule: null })
+  const panel = await open()
+  await panel.get('#chrome-schedule').trigger('click')
+  expect(panel.get<HTMLButtonElement>('#schedule-preview').element.disabled).toBe(true)
+  for (const id of ['group', 'idle', 'duplicates']) await panel.get('#schedule-' + id).setValue(true)
+  run.mockResolvedValueOnce({ token: 106, actions: [...state.schedule.review,
+    { kind: 'classifyTabs', revision: 5, windowId: 32, tabIds: [6, 7], name: 'docs.example' }] })
+  await panel.get('#schedule-preview').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_schedule_preview', { options: state.schedule.options, revision: 5 })
+  expect(panel.get('.schedule').text()).toContain('保留第 3 页')
+  expect(panel.get('.schedule').text()).toContain('收起到托盘后继续')
+  expect(panel.get<HTMLButtonElement>('#schedule-start').element.disabled).toBe(true)
+  await panel.get('#schedule-allow-group').setValue(true)
+  read.mockResolvedValue(state)
+  await panel.get('#schedule-start').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenLastCalledWith('chrome_schedule', { change: { kind: 'start', token: 106, allowGroup: true } })
+  expect(panel.emitted('schedule')?.at(-1)).toEqual([106])
+  expect(panel.get('.schedule').text()).toContain('下次')
+  await panel.get('#chrome-tabs').trigger('click')
+  expect(panel.get<HTMLButtonElement>('#auto-organize').element.disabled).toBe(true)
+  await panel.get('.schedule-summary button').trigger('click')
+  read.mockResolvedValue({ ...state, schedule: null })
+  await panel.get('#schedule-stop').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenLastCalledWith('chrome_schedule', { change: { kind: 'stop', token: 106 } })
+  expect(panel.emitted('schedule')?.at(-1)).toEqual([null])
+  expect(panel.find('#schedule-stop').exists()).toBe(false)
+})
+
+it.each(['timeout', 'revision', 'hidden', 'window'])('cancels schedule previews on %s', async reason => {
+  const state = { ...scheduled(), schedule: null }
+  read.mockResolvedValue(state)
+  const panel = await open()
+  await panel.get('#chrome-schedule').trigger('click')
+  await panel.get('#schedule-idle').setValue(true)
+  run.mockResolvedValueOnce({ token: 27, actions: [] })
+  await panel.get('#schedule-preview').trigger('click')
+  await flushPromises()
+  expect(panel.find('#schedule-start').exists()).toBe(true)
+  if (reason === 'timeout') await advance(60_000)
+  if (reason === 'revision') {
+    read.mockResolvedValue({ ...state, profiles: [{ ...state.profiles[0], revision: 6 }] })
+    await advance()
+  }
+  if (reason === 'hidden') await panel.setProps({ visible: false })
+  if (reason === 'window') await panel.get('[aria-label="选择普通窗口"]').setValue('31')
+  expect(panel.find('#schedule-start').exists()).toBe(false)
+  expect(run).toHaveBeenCalledTimes(1)
+})
+
+it('rechecks a changed snapshot without grouping and invalidates earlier selections and confirmation on a new round', async () => {
+  const state = scheduled()
+  read.mockResolvedValue(state)
+  const panel = await open()
+  await panel.get('#chrome-schedule').trigger('click')
+  const copy = '[aria-label="待确认关闭重复页第 1 页"]'
+  await panel.get(copy).setValue(true)
+  const plan = { ...state.schedule, reviewAt: Date.now() + 1500,
+    review: state.schedule.review.map(action => ({ ...action, revision: 6 })) }
+  const profiles = [{ ...state.profiles[0], revision: 6 }]
+  read.mockResolvedValue({ ...state, profiles, schedule: { ...plan, reviewAt: null, review: [] } })
+  await advance()
+  expect(panel.find(copy).exists()).toBe(false)
+  read.mockResolvedValue({ ...state, profiles, schedule: plan })
+  await panel.get('#schedule-recheck').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_schedule', { change: { kind: 'review', token: 106, revision: 6 } })
+  expect(panel.get<HTMLInputElement>(copy).element.checked).toBe(false)
+  await panel.get(copy).setValue(true)
+  await panel.findAll('.schedule button').find(button => button.text() === '核对关闭')!.trigger('click')
+  expect(panel.get('.review').text()).toContain('保留第 3 页')
+  read.mockResolvedValue({ ...state, profiles, schedule: { ...plan, lastAt: Date.now() + 1500, review: [], reviewAt: null } })
+  await advance()
+  expect(panel.find('#confirm-chrome').exists()).toBe(false)
+  expect(run).toHaveBeenCalledTimes(1)
+})
+
+it.each([0, 1])('submits scheduled review %i only after checking a subset and confirming the same round', async index => {
+  const state = scheduled()
+  read.mockResolvedValue(state)
+  const panel = await open()
+  await panel.get('#chrome-schedule').trigger('click')
+  const label = index === 0 ? '待确认关闭重复页第 2 页' : '待确认休眠第 4 页'
+  await panel.get('[aria-label="' + label + '"]').setValue(true)
+  await panel.findAll('.schedule button').find(button => button.text() === (index === 0 ? '核对关闭' : '核对休眠'))!.trigger('click')
+  expect(run).not.toHaveBeenCalled()
+  expect(panel.get('.review').text()).toContain('草稿')
+  await panel.get('#confirm-chrome').trigger('click')
+  await flushPromises()
+  const { token, reviewAt, lastAt, review } = state.schedule
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_schedule', {
+    change: { kind: 'submit', proof: { token, reviewAt, lastAt },
+      action: { ...review[index], tabIds: [index === 0 ? 2 : 4], session: 41 } },
+  })
+})
 async function openOrganizer(state = organizerSnapshot()) {
   read.mockResolvedValue(state)
   const panel = await open()

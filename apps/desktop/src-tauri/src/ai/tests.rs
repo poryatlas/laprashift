@@ -34,6 +34,44 @@ fn approved_pi_acceptance() {
     validate_pi_tasks(None)
 }
 
+#[test]
+#[ignore = "requires explicit consent for up to five paid synthetic requests to the saved model"]
+fn approved_saved_acceptance() {
+    assert!(std::env::var("LAPRASHIFT_TEST_LIVE_SAVED").is_ok_and(|v| v == "synthetic-only"));
+    let file = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("io.github.poryatlas.laprashift")
+        .join("ai-service-v1.json");
+    let prefs = Preferences::read(&file).unwrap();
+    let selected = prefs.current.as_ref().expect("no saved model");
+    assert!(selected.source == "custom" && selected.auth == "bearer");
+    assert!(selected.base_url.starts_with("https://"));
+    assert_eq!(
+        selected.proxy_port,
+        Some(10808),
+        "select the local proxy before this test"
+    );
+    verify_synthetic_tasks(&prefs, Some(&file));
+}
+
+#[test]
+#[ignore = "one unauthenticated model list request through the selected local proxy"]
+fn approved_openai_proxy_reachability() {
+    assert!(std::env::var("LAPRASHIFT_CHECK_PROXY").is_ok_and(|v| v == "10808-no-key"));
+    let mut r = task("models", Value::Null);
+    r.input = None;
+    r.config.model.clear();
+    r.config.base_url = "https://api.openai.com/v1".into();
+    r.config.proxy_port = Some(10808);
+    assert!(r.key.is_empty() && r.config.auth == "none");
+    match exchange(&Preferences::default(), &r, &|| true) {
+        Err("auth") => {
+            println!("HTTPS response received: authorization required (no token supplied)")
+        }
+        Ok(_) => println!("HTTPS response received without credentials"),
+        Err(reason) => panic!("proxy reachability: {reason}"),
+    }
+}
+
 pub(super) fn validate_pi_tasks(loopback: Option<&str>) {
     use std::time::Instant;
     let start = Instant::now();
@@ -58,15 +96,70 @@ pub(super) fn validate_pi_tasks(loopback: Option<&str>) {
         approved_pi: Some(info.exe().unwrap().to_owned()),
         ..Preferences::default()
     };
-    let send = |kind: &str, input: Value| {
+    verify_synthetic_tasks(&prefs, None);
+}
+
+pub(super) fn verify_synthetic_tasks(prefs: &Preferences, saved: Option<&Path>) {
+    use std::time::Instant;
+    let c = prefs.current.as_ref().unwrap();
+    let request = |kind: &str, input: Value, revision| {
+        if let Some(file) = saved {
+            let current = Preferences::read(file).unwrap();
+            assert!(
+                current.revision == prefs.revision
+                    && current.current.as_ref() == Some(c)
+                    && current.credentials.get(&c.base_url) == prefs.credentials.get(&c.base_url),
+                "selection changed"
+            );
+        }
         let mut r = task(kind, input);
-        r.revision = Some(1);
+        r.revision = revision;
         r.config = c.clone();
         let begin = Instant::now();
-        let answer = exchange(&prefs, &r, &|| true).unwrap();
+        let answer = exchange(prefs, &r, &|| true);
         println!("{kind} ms={}", begin.elapsed().as_millis());
-        serde_json::from_str::<Value>(answer.as_str().unwrap()).expect("invalid reply format")
+        answer.unwrap()
     };
+    // Mirror the three candidate checks before sending the two synthetic
+    // application samples. Abort on the first failure without trying another account.
+    let response = request("connection", json!("ping"), None);
+    assert!(response.as_str().is_some_and(|s| s.trim() == "OK"));
+    let parse = |raw: Value| {
+        serde_json::from_str::<Value>(raw.as_str().unwrap()).expect("invalid reply format")
+    };
+    let sample = parse(request(
+        "tabs",
+        json!([
+            {"id":1,"host":"docs.example","title":"API 使用手册"},
+            {"id":2,"host":"docs.example","title":"API 参考"},
+            {"id":3,"host":"news.example","title":"天气"}
+        ]),
+        None,
+    ));
+    assert!(sample.as_object().is_some_and(|o| o.len() == 1));
+    assert!(sample["groups"].as_array().is_some_and(|g| g.len() == 1));
+    let group = &sample["groups"][0];
+    assert!(
+        group.as_object().is_some_and(|o| o.len() == 2)
+            && group["name"]
+                .as_str()
+                .is_some_and(|n| !n.trim().is_empty() && n.chars().count() <= 24)
+            && (group["ids"] == json!([1, 2]) || group["ids"] == json!([2, 1]))
+    );
+    let sample = parse(request(
+        "monitorCheck",
+        json!({"startGB":3.2,"endGB":4.6,"cpuPercent":null}),
+        None,
+    ));
+    assert!(
+        sample.as_object().is_some_and(|o| o.len() == 3)
+            && sample["deltaGB"]
+                .as_f64()
+                .is_some_and(|v| (v - 1.4).abs() <= 4.0 * f64::EPSILON)
+            && sample.get("cpuPercent") == Some(&Value::Null)
+            && sample.get("cause") == Some(&Value::Null)
+    );
+    let send = |kind: &str, input: Value| parse(request(kind, input, Some(prefs.revision)));
     let tabs = send(
         "tabs",
         json!([
@@ -91,10 +184,7 @@ pub(super) fn validate_pi_tasks(loopback: Option<&str>) {
                 .chars()
                 .all(|c| c.is_alphanumeric() || " -_（）()".contains(c))
     );
-    println!(
-        "Approved synthetic group={}",
-        json!({"name":name,"ids":[1,2]})
-    );
+    println!("Synthetic grouping passed, ids 1 and 2 only");
     let results = send(
         "monitor",
         json!({"scope":"chrome","minutes":10,"startMiB":2048,"endMiB":2560,
@@ -137,14 +227,24 @@ fn synthetic_windows_credential_is_bound_to_its_exact_address() {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
             for version in [2, 3] {
-                let _ = vault::remove(&self.1, version);
+                let _ = vault::SystemStore.remove(Entry {
+                    address: &self.1,
+                    version,
+                });
             }
         }
     }
     let _cleanup = Cleanup(file.clone(), c.base_url.clone());
     let read = || Preferences::read(&file).unwrap();
     for (rev, key) in [(1, "test-value-a"), (2, "test-value-b")] {
-        let status = read().apply(&file, rev, Some(c.clone()), key).unwrap();
+        let mut draft = c.clone();
+        draft.model.clear();
+        draft.proxy_port = Some(10808);
+        let status = read()
+            .persist(&file, rev, Some(draft.clone()), key, false)
+            .unwrap();
+        assert!(status.current.is_none() && status.connection == Some(draft.clone()));
+        assert!(read().connection == Some(draft));
         assert!(!status.cleanup_failed);
         assert!(!serde_json::to_string(&status)
             .unwrap()
@@ -157,9 +257,28 @@ fn synthetic_windows_credential_is_bound_to_its_exact_address() {
         };
         assert!(matches!(read().key(&other, ""), Err("missing_key")));
     }
-    assert!(matches!(vault::get(&c.base_url, 2), Err("missing_key")));
-    vault::remove(&c.base_url, 3).unwrap();
+    c.proxy_port = Some(10808);
+    let current = read().apply(&file, 3, Some(c.clone()), "").unwrap();
+    assert!(current.current.as_ref() == Some(&c));
+    assert_eq!(read().key(&c, "").unwrap().as_deref(), Some("test-value-b"));
+    assert!(matches!(
+        vault::SystemStore.read(Entry {
+            address: &c.base_url,
+            version: 2
+        }),
+        Err(lapra_core::credentials::StoreError::Missing)
+    ));
+    vault::SystemStore
+        .remove(Entry {
+            address: &c.base_url,
+            version: 3,
+        })
+        .unwrap();
     assert!(matches!(read().key(&c, ""), Err("missing_key")));
+    // An address copied without its credential must still be removable.
+    let forgotten = read().forget(&file, 4, &c.base_url).unwrap();
+    assert!(!forgotten.cleanup_failed && forgotten.saved_bases.is_empty());
+    assert!(read().credentials.is_empty());
 }
 
 fn custom() -> Config {
@@ -170,10 +289,11 @@ fn custom() -> Config {
         base_url: "https://example.test/v1".into(),
         model: "fixture".into(),
         auth: "none".into(),
+        proxy_port: None,
     }
 }
 
-fn task(name: &str, data: Value) -> Exchange {
+pub(super) fn task(name: &str, data: Value) -> Exchange {
     serde_json::from_value(
         json!({"task":name,"config":custom(),"key":"","input":data,"ticket":"synthetic"}),
     )
@@ -213,10 +333,79 @@ fn preferences_are_optional_revisioned_and_keep_one_rollback() {
     assert!(now.current == Some(other.clone()) && now.previous == Some(c));
     read().apply(&path, 3, None, "").unwrap();
     assert!(read().current.is_none() && read().previous == Some(other));
+    let mut meta = read();
+    for invalid in [0, meta.revision + 1] {
+        meta.credentials
+            .insert("https://fixture.invalid/v1".into(), invalid);
+        fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert_eq!(Preferences::read(&path).err(), Some("storage"));
+    }
     fs::write(&path, b"bad").unwrap();
     assert_eq!(Preferences::read(&path).err(), Some("storage"));
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn connection_can_be_saved_before_discovery_without_switching_a_model() {
+    let folder = std::env::temp_dir().join(format!("LapraShift-connection-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("settings.json");
+    let old = custom();
+    let mut previous = custom();
+    previous.model = "previous".into();
+    let stored = json!({"revision":7,"current":old,"previous":previous,"credentials":{}});
+    assert!(stored["current"].get("proxyPort").is_none());
+    fs::write(&file, stored.to_string()).unwrap();
+    let read = || Preferences::read(&file).unwrap();
+    assert!(read().current.as_ref().unwrap().proxy_port.is_none());
+    let mut draft = Config {
+        model: String::new(),
+        proxy_port: Some(10808),
+        ..custom()
+    };
+    assert_eq!(
+        read().apply(&file, 7, Some(draft.clone()), "").err(),
+        Some("invalid")
+    );
+    let saved = read()
+        .persist(&file, 7, Some(draft.clone()), "", false)
+        .unwrap();
+    assert!(saved.current.as_ref() == Some(&old) && saved.previous == Some(previous));
+    assert!(
+        saved.connection.as_ref() == Some(&draft) && read().connection.as_ref() == Some(&draft)
+    );
+    assert_eq!(
+        read()
+            .persist(&file, 7, Some(draft.clone()), "", false)
+            .err(),
+        Some("stale")
+    );
+    assert!(read().current == Some(old.clone()));
+    draft.model = "next".into();
+    let active = read().apply(&file, 8, Some(draft.clone()), "").unwrap();
+    assert!(active.previous == Some(old) && active.current == Some(draft.clone()));
+    assert!(read().connection == Some(draft.clone()));
+    // Exact route is part of task approval. A stale client cannot silently go direct.
+    let mut r = task(
+        "tabs",
+        json!([{"id":1,"host":"a.example"},{"id":2,"host":"a.example"}]),
+    );
+    r.config = draft.clone();
+    r.config.proxy_port = None;
+    r.revision = Some(9);
+    assert_eq!(exchange(&read(), &r, &|| false), Err("stale"));
+    r.config = draft.clone();
+    assert_eq!(exchange(&read(), &r, &|| false), Err("cancelled"));
+    draft.source = "pi".into();
+    draft.auth = "pi".into();
+    assert_eq!(draft.validate(false), Err("invalid"));
+    assert_eq!(
+        read().persist(&file, 9, Some(draft), "", false).err(),
+        Some("invalid")
+    );
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(folder).unwrap();
 }
 
 #[test]

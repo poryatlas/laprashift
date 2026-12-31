@@ -4,8 +4,30 @@
   if (!root) return false
   if (trayStage) {
     if (!document.querySelector('#resident:checked') || !document.querySelector('#hide:enabled')) return false
+    if (trayStage.startsWith('page-')) {
+      return !!document.querySelector(`#${trayStage.slice(5)}-page[aria-pressed="true"]`)
+    }
     const name = document.querySelector('#endpoint-name')
     const input = document.querySelector('#endpoint-port')
+    if (trayStage === 'guide') {
+      const guide = document.querySelector('.setup')
+      if (!guide) {
+        document.querySelector('#setup-page:enabled')?.click()
+        return false
+      }
+      const detect = guide.querySelector('#setup-detect:enabled')
+      if (!root.dataset.detected) {
+        if (!detect || guide.querySelectorAll('.ports li').length !== 1 ||
+          guide.querySelector('.ports li').textContent.trim() !== '10808') return false
+        root.dataset.detected = '1'
+        detect.click()
+        return false
+      }
+      if (!detect || !guide.querySelector('[role="status"]')?.textContent.includes('检测完成') ||
+        !guide.querySelector('.ports')?.textContent.includes('TCP') || guide.querySelector('[role="alert"]')) return false
+      guide.querySelector('#setup-skip').click()
+      return true
+    }
     if (trayStage === 'draft') {
       if (!root.dataset.chromeChecked) {
         // The off-screen fixture has no packaged host. Verify a successful
@@ -42,8 +64,40 @@
           document.querySelector('#ai-page:enabled')?.click()
           return false
         }
-        if (!document.querySelector('#ai-rules[aria-pressed="true"]') ||
-          !document.querySelector('#ai-current')?.textContent.includes('AI 未启用')) return false
+        if (!document.querySelector('#ai-current')?.textContent.includes('AI 未启用')) return false
+        if (!root.dataset.aiDraft) {
+          if (!document.querySelector('#ai-rules[aria-pressed="true"]')) return false
+          document.querySelector('#ai-custom:enabled')?.click()
+          root.dataset.aiDraft = 'custom'
+          return false
+        }
+        if (root.dataset.aiDraft === 'custom') {
+          const key = document.querySelector('#ai-key[type="password"]')
+          if (!key || document.querySelector('#ai-proxy-port')?.value !== '10808') return false
+          key.value = 'fixture-only'
+          key.dispatchEvent(new Event('input', { bubbles: true }))
+          root.dataset.aiDraft = 'filled'
+          return false
+        }
+        if (root.dataset.aiDraft === 'filled') {
+          const save = document.querySelector('#ai-save-connection:enabled')
+          if (!save || !document.querySelector('#ai-apply:disabled')) return false
+          save.click()
+          root.dataset.aiDraft = 'review'
+          return false
+        }
+        const preview = document.querySelector('#ai-review')?.textContent
+        if (!preview?.includes('10808') || preview.includes('fixture-only') ||
+          !document.querySelector('#ai-confirm:enabled')) return false
+        // The native smoke service has no settings path. Check real command
+        // registration and recoverability without writing a connection or key.
+        if (root.dataset.aiDraft === 'review') {
+          document.querySelector('#ai-confirm').click()
+          root.dataset.aiDraft = 'writing'
+          return false
+        }
+        if (!document.querySelector('.ai-settings [role="alert"]')?.textContent.includes('本机设置不可用')) return false
+        document.querySelector('#ai-back').click()
         root.dataset.aiChecked = '1'
       }
       if (!document.querySelector('#endpoint-page[aria-pressed="true"]')) {
@@ -208,6 +262,30 @@
   const inherit = document.querySelector('input[value="inherit"]')
   if (!inherit) return false
   const demo = document.querySelector('#demo')
+  if (demo && !root.dataset.walkedGuide) {
+    const stage = root.dataset.guideStep
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) return false
+    if (!stage && document.querySelector('#home-page[aria-pressed="true"]') && document.querySelector('.dashboard')) {
+      document.querySelector('#settings-page').click()
+      root.dataset.guideStep = 'settings'
+    } else if (stage === 'settings' && document.querySelector('#reopen-guide')) {
+      document.querySelector('#reopen-guide').click()
+      root.dataset.guideStep = 'setup'
+    } else if (stage === 'setup' && document.querySelector('#setup-detect')) {
+      document.querySelector('#setup-next').click()
+      root.dataset.guideStep = 'preferences'
+    } else if (stage === 'preferences' && document.querySelector('#setup-launch')) {
+      document.querySelector('#setup-next').click()
+      root.dataset.guideStep = 'services'
+    } else if (stage === 'services' && document.querySelector('#setup-finish')) {
+      document.querySelector('#setup-finish').click()
+      root.dataset.guideStep = 'home'
+    } else if (stage === 'home' && document.querySelector('#home-launch')) {
+      document.querySelector('#home-launch').click()
+      root.dataset.walkedGuide = '1'
+    }
+    return false
+  }
   if (!root.dataset.initial) {
     if (!inherit.checked || document.querySelector('#port') ||
         document.querySelector('footer code')?.textContent !== '不添加代理参数') return false

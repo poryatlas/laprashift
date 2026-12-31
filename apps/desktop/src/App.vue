@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
-  Activity, Bookmark, ChartNoAxesCombined, CircleAlert, CodeXml, FlaskConical, FolderOpen, MessagesSquare, MousePointerClick,
-  LayoutGrid, Network, PanelBottomClose, Power, Stethoscope, Trash2, ListChecks, PanelsTopLeft,
-  ArchiveRestore, Plane, ScanSearch, Send, ShieldCheck, SquareTerminal, Sparkles,
+  Activity, Bookmark, CircleAlert, CodeXml, FlaskConical, FolderOpen, MessagesSquare,
+  MousePointerClick, PanelBottomClose, Power, Stethoscope, Trash2,
+  Plane, ScanSearch, Send, ShieldCheck, SquareTerminal,
 } from '@lucide/vue'
+import { version } from '../package.json'
+import { pages, type Page } from './navigation'
+import { useScheduleNotice } from './scheduleNotice'
+import SetupGuide from './SetupGuide.vue'
+import Dashboard from './Dashboard.vue'
 import mark from '../src-tauri/icon.svg'
 import LaunchForm from './LaunchForm.vue'
 import Diagnostics from './Diagnostics.vue'
@@ -47,16 +53,70 @@ const submitting = ref(false)
 const inspecting = ref(false)
 const batchBusy = ref(false)
 const busy = computed(() => selecting.value || submitting.value || saving.value || batchBusy.value)
-const page = ref<'launch' | 'overview' | 'endpoints' | 'quality' | 'traffic' | 'journal' | 'transfer' | 'chrome' | 'ai'>('launch')
+const page = ref<Page>(windows ? 'home' : 'launch')
+const title = computed(() => pages.find(item => item.key === page.value)?.label)
+const { schedule, uncertain, stopping, updateSchedule, stopSchedule } = useScheduleNotice(windows, visible, page)
+const guideFlag = 'laprashift.guide.v1'
+const guideOpen = ref(false)
+const welcome = ref(windows)
+if (windows) {
+  try { welcome.value = localStorage.getItem(guideFlag) !== 'done' } catch { /* Storage is optional. */ }
+}
+function finishGuide() {
+  guideOpen.value = false
+  welcome.value = false
+  page.value = 'home'
+  try { localStorage.setItem(guideFlag, 'done') } catch { /* Dismiss for this session. */ }
+}
+function unavailable(key: Page) {
+  if (busy.value || (['overview', 'endpoints'].includes(key) && !writable.value)) return true
+  if (key === 'transfer' && !settings.value) return true
+  return !['home', 'launch', 'overview', 'endpoints', 'settings', 'setup'].includes(key)
+    && (quality.busy || traffic.busy)
+}
+function navigate(key: Page) {
+  if (unavailable(key)) return
+  if (key === 'quality') return showQuality()
+  if (key === 'setup') guideOpen.value = true
+  page.value = key
+}
+watch(page, () => document.getElementById('page-title')?.focus(), { flush: 'post' })
+let stopNavigation: UnlistenFn | undefined
+let disposed = false
+const trayBlocked = ref(false)
+onMounted(async () => {
+  if (!windows) return
+  try {
+    const stop = await listen<unknown>('tray-navigate', ({ payload }) => {
+      if (disposed || (payload !== 'home' && payload !== 'chrome' && payload !== 'journal')) return
+      trayNavigate(payload)
+    }, { target: 'main' })
+    if (disposed) stop()
+    else stopNavigation = stop
+  } catch {
+    if (!disposed) issue.value = '无法接收托盘导航，请在窗口中选择页面。'
+  }
+})
+onBeforeUnmount(() => {
+  disposed = true
+  stopNavigation?.()
+})
 function showAi() {
   if (!busy.value && !quality.busy && !traffic.busy) page.value = 'ai'
 }
 const qualityHint = ref<QualityHint>()
-const quality = useQuality(windows, visible, () => showQuality())
-const traffic = useTraffic(windows, visible, () => showTraffic())
+function trayNavigate(key: Page) {
+  trayBlocked.value = unavailable(key)
+  if (!trayBlocked.value) navigate(key)
+}
+const quality = useQuality(windows, visible, () => trayNavigate('quality'))
+const traffic = useTraffic(windows, visible, () => trayNavigate('traffic'))
+watch(() => busy.value || quality.busy || traffic.busy, value => {
+  if (!value) trayBlocked.value = false
+})
 const background = computed(() => {
   if (quality.syncError || traffic.stale) return '后台状态未知'
-  return [quality.occupied && '质量检测中', traffic.active && '流量记录中'].filter(Boolean).join(' · ') || '无后台采集'
+  return [quality.occupied && '质量检测中', traffic.active && '流量记录中'].filter(Boolean).join(' · ') || '流量与质量采集未开启'
 })
 function showTraffic() {
   if (!busy.value && !traffic.busy && !quality.busy) page.value = 'traffic'
@@ -111,6 +171,7 @@ function selectionFailed(error: unknown) {
 
 async function select(source: Kind, entry?: Saved) {
   if (!windows || busy.value) return
+  page.value = 'launch'
   selecting.value = true
   selectionError.value = ''
   let selected: Target | null = null
@@ -130,6 +191,12 @@ async function select(source: Kind, entry?: Saved) {
     if (selected) identity.value?.focus()
     else document.getElementById(source)?.focus()
   }
+}
+
+function reselectEntry() {
+  if (busy.value) return
+  selectionFailed('saved_changed')
+  page.value = 'launch'
 }
 
 function openEntry(entry: Saved) {
@@ -218,24 +285,26 @@ async function edit() {
 </script>
 
 <template>
-  <header>
-    <img :src="mark" alt="" width="36" height="36" />
-    <strong>LapraShift</strong>
-    <span>{{ windows ? 'Windows · 0.3 预览版' : desktop ? '开发预览' : '浏览器预览' }}</span>
-    <svg class="sea" viewBox="0 0 360 60" aria-hidden="true">
-      <circle cx="269" cy="32" r="22" fill="#cb5b34" />
-      <path d="M0 60C65 54 66 32 125 41S199 21 241 31S308 26 360 11V60Z" fill="var(--foam)" />
-      <g fill="none" stroke="currentColor">
-        <path d="M202 14q6 -1 9 4q2 -4 8 -5M179 23q4 0 6 3q2 -3 6 -3M313 8q4 0 6 3q2 -3 6 -4"/>
-        <path opacity=".4" d="M62 52C126 27 123 68 196 41S245 67 360 17M58 57C126 31 125 72 196 45S246 71 360 21"/>
-      </g>
-      <path d="M69 60C125 37 133 76 199 49S254 72 360 25V60Z" fill="var(--sea)" />
-    </svg>
-  </header>
-
+  <aside v-if="windows" class="rail">
+    <div class="brand"><img :src="mark" alt="" width="34" height="34" /><strong>LapraShift</strong></div>
+    <nav class="pages" aria-label="启动台功能">
+      <template v-for="item in pages" :key="item.key">
+        <span class="nav-section" v-if="'group' in item">{{ item.group }}</span>
+        <button type="button" :id="item.id" :aria-pressed="page === item.key" :title="item.label"
+          :disabled="unavailable(item.key)" @click="navigate(item.key)">
+          <component :is="item.icon" :size="17" aria-hidden="true" />
+          {{ item.label }}
+          <small v-if="item.key === 'overview' && settings?.entries.length">{{ settings.entries.length }}</small>
+          <i v-if="(item.key === 'chrome' && schedule != null) || (item.key === 'traffic' && traffic.active)
+            || (item.key === 'quality' && quality.occupied)" aria-label="任务进行中"></i>
+        </button>
+      </template>
+    </nav>
+    <small class="build-label">Windows · {{ version }}</small>
+  </aside>
   <main>
     <div class="heading">
-      <h1>{{ windows || !desktop ? '应用启动台' : '代理工具' }}</h1>
+      <h1 id="page-title" tabindex="-1">{{ windows ? title : desktop ? '代理工具' : '应用启动台 · 浏览器预览' }}</h1>
       <div v-if="settings?.trayAvailable" class="tray">
         <label title="手动启动后生效，不注册开机启动">
           <input id="resident" type="checkbox" :checked="settings.resident" :disabled="busy || !writable"
@@ -252,38 +321,43 @@ async function edit() {
       <span v-else-if="settings">托盘不可用，关闭窗口将退出</span>
       <span v-else><ShieldCheck aria-hidden="true" :size="16" />系统代理保持不变</span>
     </div>
+    <p v-if="trayBlocked" role="status">操作进行中，请在完成后重新选择托盘菜单。</p>
     <p v-if="issue || settings?.warning" class="error settings-error" role="alert">
       {{ issue || explain(settings?.warning) }}
     </p>
-    <nav v-if="windows" class="pages" aria-label="启动台功能">
-      <button type="button" id="launch-page" :aria-pressed="page === 'launch'" :disabled="busy" @click="page = 'launch'">
-        <MousePointerClick :size="16" aria-hidden="true" />启动与检查
-      </button>
-      <button v-if="settings && writable" type="button" id="overview" :aria-pressed="page === 'overview'" :disabled="busy" @click="page = 'overview'">
-        <LayoutGrid :size="16" aria-hidden="true" />应用总览<small v-if="settings.entries.length">{{ settings.entries.length }}</small>
-      </button>
-      <button v-if="settings && writable" type="button" id="endpoint-page" :aria-pressed="page === 'endpoints'" :disabled="busy" @click="page = 'endpoints'">
-        <Network :size="16" aria-hidden="true" />本机代理入口
-      </button>
-      <button type="button" id="quality-page" :aria-pressed="page === 'quality'" :disabled="busy || quality.busy" @click="showQuality()">
-        <Stethoscope :size="16" aria-hidden="true" />诊断中心
-      </button>
-      <button type="button" id="traffic-page" :aria-pressed="page === 'traffic'" :disabled="busy || traffic.busy || quality.busy" @click="showTraffic">
-        <ChartNoAxesCombined :size="16" aria-hidden="true" />流量历史
-      </button>
-      <button type="button" id="journal-page" :aria-pressed="page === 'journal'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'journal'">
-        <ListChecks :size="16" aria-hidden="true" />事件中心
-      </button>
-      <button type="button" id="chrome-page" :aria-pressed="page === 'chrome'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'chrome'">
-        <PanelsTopLeft :size="16" aria-hidden="true" />Chrome 管理
-      </button>
-      <button type="button" id="ai-page" :aria-pressed="page === 'ai'" :disabled="busy || traffic.busy || quality.busy" @click="showAi">
-        <Sparkles :size="16" aria-hidden="true" />AI 服务
-      </button>
-      <button v-if="settings" type="button" id="transfer-page" :aria-pressed="page === 'transfer'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'transfer'">
-        <ArchiveRestore :size="16" aria-hidden="true" />迁移与备份
-      </button>
-    </nav>
+    <div v-if="page !== 'chrome' && (schedule != null || uncertain)" class="quality-notice">
+      <span v-if="uncertain" role="status">定时整理状态未知，请到 Chrome 管理复核。</span>
+      <span v-else role="status">Chrome 有定时整理计划 · 休眠和关闭需要确认</span>
+      <button type="button" :disabled="unavailable('chrome')" @click="navigate('chrome')">查看整理</button>
+      <button v-if="schedule != null" id="stop-schedule-background" type="button" :disabled="stopping" @click="stopSchedule">停止定时整理</button>
+    </div>
+    <div v-if="guideOpen && page !== 'setup'" class="quality-notice">
+      <span>使用引导已暂停，完成当前操作后可继续。</span>
+      <button id="resume-guide" type="button" :disabled="busy" @click="navigate('setup')">返回引导</button>
+      <button type="button" @click="guideOpen = false">收起</button>
+    </div>
+    <SetupGuide v-if="guideOpen" v-show="page === 'setup'" :settings="settings"
+      :visible="visible && page === 'setup'" @navigate="navigate" @finish="finishGuide" />
+    <Dashboard v-if="page === 'home'" :settings="settings" :welcome="welcome && !guideOpen"
+      :visible="visible" :alerts="!traffic.stale && traffic.active ? traffic.state?.health?.alerts : undefined" @diagnose="showQuality"
+      :unavailable="unavailable" :background="background" @navigate="navigate" @skip="finishGuide" @open="openEntry" @reselect="reselectEntry" />
+    <section v-if="page === 'settings'" class="settings-panel">
+      <h2>启动与关闭</h2>
+      <p>仅手动启动，不注册开机启动项。托盘常驻时，可从托盘图标唤出主窗口或完全退出。</p>
+      <label v-if="settings?.trayAvailable">
+        <input id="settings-resident" type="checkbox" :checked="settings.resident" :disabled="busy || !writable" @change="toggleResident" />
+        关闭窗口时保留托盘和已开启的后台任务
+      </label>
+      <p v-else>托盘不可用，关闭窗口将退出。</p>
+      <h2>本机配置</h2>
+      <p>仅为所选应用设置下次启动方式。代理规则由现有代理工具管理。AI 服务由你手动配置，所有任务共用一个默认模型。</p>
+      <div class="settings-links">
+        <button type="button" id="reopen-guide" :disabled="busy" @click="navigate('setup')">打开使用引导</button>
+        <button type="button" :disabled="unavailable('transfer')" @click="navigate('transfer')">迁移与备份</button>
+        <button type="button" :disabled="unavailable('ai')" @click="navigate('ai')">管理 AI 服务</button>
+      </div>
+      <small>LapraShift · Windows · {{ version }}</small>
+    </section>
     <div v-if="page !== 'traffic' && (traffic.stale || traffic.active || traffic.state?.error)" class="quality-notice traffic-notice">
       <span v-if="traffic.stale" class="error" role="alert">流量记录状态未知，请刷新。</span>
       <span v-else-if="traffic.state" role="status" :class="{ error: traffic.state.error || traffic.state.health?.alerts.length }">
@@ -310,7 +384,7 @@ async function edit() {
     <TrafficHistory v-if="page === 'traffic'" :traffic="traffic" :settings="settings" :visible="visible" />
     <JournalCenter v-if="page === 'journal'" :visible="visible" :entries="settings?.entries ?? []" />
     <AiSettings v-if="page === 'ai'" :visible="visible" @busy="batchBusy = $event" />
-    <ChromeCenter v-if="page === 'chrome'" :visible="visible" :endpoints="settings?.endpoints ?? []" @busy="batchBusy = $event" @ai="showAi" />
+    <ChromeCenter @schedule="updateSchedule" v-if="page === 'chrome'" :visible="visible" :endpoints="settings?.endpoints ?? []" @busy="batchBusy = $event" @ai="showAi" />
     <TransferCenter v-if="page === 'transfer' && settings" :settings="settings" :visible="visible"
       :saving="saving" :change="change" @applied="changeSelection()" />
     <AppOverview :change="change" v-if="page === 'overview' && settings" :settings="settings" :visible="visible" :saving="saving"
