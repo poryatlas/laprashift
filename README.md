@@ -4,7 +4,7 @@
 
 <p align="center"><strong><a href="docs/windows-quick-start.md">Quick start</a></strong> · English · <a href="README.zh-CN.md">简体中文</a></p>
 
-**Windows x64 · 0.4.0-rc.6** is an unsigned release candidate. If you already have the portable build, extract it to a local folder and open `LapraShift.exe`. You need WebView2. You can also [run from source](#run-from-source).
+**Windows x64 · 0.4.0-rc.9** is an unsigned release candidate. If you already have the portable build, extract it to a local folder and open `LapraShift.exe`. You need WebView2. You can also [run from source](#run-from-source).
 
 On the home page, open **启动与检查** (Launch and check). Select **内置验证程序** (built-in verifier), keep **沿用原设置** selected and click **仅本次启动**. The result **验证程序已收到预览中的参数** confirms the verifier received the previewed arguments. This check needs no proxy, sign-in or administrator privileges and saves no preference.
 
@@ -19,9 +19,9 @@ A TCP check only tells you whether something is listening. An existing instance 
 
 | Task | What to expect |
 | --- | --- |
-| Launch saved apps | Save a preference or a group, then start closed apps from the tray. Graceful restart requires a second confirmation and is limited to verified Discord Stable and T3 Code (Beta) builds. |
+| Launch saved apps | Save an app or group and start closed apps from the tray. For verified Discord Stable and T3 Code (Beta) builds, choose **结束** (Quit) and confirm. Once the app exits, choose **启动** (Start) to use the new route. |
 | [Keep settings after an update](docs/windows-preview.md#relink) | Verified updates to Discord, T3 Code and Store versions of ChatGPT / Codex keep their routes and groups. Review a changed installation in **应用与组合 → 重新关联**. Skydive shares the Codex host. Both launch paths still need real cold-start tests. |
-| [Manage Chrome](docs/chrome.md) | Memory sampling works without the extension. The optional extension controls the proxy for all regular windows of one profile. Tab access requires separate consent. Scheduled grouping is optional. Closing and discarding tabs require confirmation. |
+| [Manage Chrome](docs/chrome.md) | Create separate Chrome environments with their own launch routes and monitor memory without an extension. The optional extension can switch the proxy for a running profile. Tab access requires separate consent. Scheduled grouping is optional. Closing and discarding tabs require confirmation. |
 | [Check connections](docs/windows-preview.md#monitoring) | Traffic history for Clash Verge Rev and periodic quality checks are off by default. They can keep running in the tray. Remote checks require confirmation. Review the redacted event report before sharing it. |
 | [Back up and roll back](docs/windows-preview.md#switch-preview) | Back up settings before switching builds. History and AI credentials need separate handling. Restoring a damaged settings file from a valid manual backup cannot be undone. |
 

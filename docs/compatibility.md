@@ -2,6 +2,10 @@
 
 [当前矩阵](#current) · [各版验收记录](reviews/README.md) · [路线图](../ROADMAP.md#alpha) · [0.1 验收清单](#alpha-checks) · [性能预算](architecture.md#performance) · [报告问题](https://github.com/poryatlas/laprashift/issues/new/choose)
 
+## Windows 0.4.0-rc.7 至 RC.9 · 独立环境与恢复
+
+[RC.7](reviews/0.4.0-rc.7.md)将启动与结束拆开，支持 Chrome 独立环境。[RC.8](reviews/0.4.0-rc.8.md)验证独立环境首次退出及双入口互换。[RC.9](reviews/0.4.0-rc.9.md)收录跨休眠采样修复，已用隔离副本验证程序升级和回退。整机睡眠与真实网络切换仍待实测。
+
 ## Windows 0.4.0-rc.6 · 应用升级与重新关联
 
 [升级验收](reviews/0.4.0-rc.6.md)覆盖自动检测、手动选择、组合与入口保留、安装升级和回退。[后续复测](reviews/0.4.0-rc.6-acceptance.md)覆盖 Discord 冷启动、Discord 与 T3 Code 正常重启、Chrome 隔离资料和监控。归档便携包之后的源码修复需随下次构建复测。
@@ -166,9 +170,9 @@
 <a id="current"></a>
 ## 当前矩阵
 
-[Windows 0.4 候选版](windows-preview.md)支持[已核验应用的升级与重新关联](windows-preview.md#relink)、[托盘快捷启动、组合与本机迁移](#quick-preview)。可在[事件中心](#journal-preview)查看启动、质量、流量与资源事件，结合[节点核对和告警](#diagnostics-preview)排查异常。已核验的 ChatGPT / Codex 商店版支持保存偏好、加入总览和实验性冷启动。正常重启仅限通过校验的 Discord Stable 和 T3 Code 构建。目前还没有应用通过完整业务验收。
+[Windows 0.4 候选版](windows-preview.md)支持[已核验应用的升级与重新关联](windows-preview.md#relink)、[托盘快捷启动、组合与本机迁移](#quick-preview)。可在[事件中心](#journal-preview)查看启动、结束、质量、流量与资源事件，结合[节点核对和告警](#diagnostics-preview)排查异常。已核验的 ChatGPT / Codex 商店版支持保存偏好、加入总览和实验性冷启动。目前还没有应用通过完整业务验收。
 
-**正常重启**　两款真实客户端已通过原生预检和正常重启。用户操作仍需在 Windows 对话框中确认，默认选中「取消」。本轮单独运行原生执行流程，没有自动代点系统确认框。身份变化或退出未确认时不重开，不强退。
+**结束与启动**　[实机验收](reviews/launch-controls.md)覆盖核验通过的 Discord Stable 和 T3 Code (Beta)。点「结束」并在 Windows 对话框确认后请求正常退出。退出失败不会自动强退。强制结束需要单独选择和确认，可能丢失未保存的内容。退出后需要手动点「启动」。
 
 | 候选应用 | 优先级 | Windows x64 | macOS Apple Silicon | 首先验证的操作 |
 | --- | --- | --- | --- | --- |
@@ -177,7 +181,7 @@
 | T3 Code | Windows 旧版替换 | [已测代理冷启动和工作区恢复](#t3-preview-3) | 未排期 | 核对专用分流、模型请求和运行中断线重连 |
 | Skydive | Windows 旧版替换 | [已核对安装清单、别名参数和共享宿主保护](#quick-preview) | 未排期 | 在共享宿主正常退出后验证真实冷启动和网络行为，已有实例始终跳过 |
 | Telegram Desktop | 可选 | [已测安装识别和启动预览](#t3-preview-3)，仅沿用原设置 | 待验证 | 同步测试消息，检查应用内原有代理设置是否保留 |
-| Chrome | [管理中心](chrome.md) | [隔离资料已测](reviews/0.4.0-rc.6-acceptance.md)，正式安装与手动授权联测待完成 | 待验证 | 核对真实站点、切换代理后的新旧连接、资源采样与标签页操作 |
+| Chrome | [管理中心](chrome.md) | [独立环境已测](reviews/0.4.0-rc.8.md)，扩展正式安装与手动授权联测待完成 | 待验证 | 核对真实站点、切换代理后的新旧连接、资源采样与标签页操作 |
 
 每条结果绑定操作系统版本、架构、客户端版本、安装渠道、测试操作、LapraShift 提交和测试日期。升级后如果观察到行为改变，应标为待复验。Chromium 参数预览只能验证参数生成，不能推断任何客户端的兼容性。
 

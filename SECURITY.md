@@ -11,7 +11,7 @@ In private, include the affected commit, OS version, observed impact, and minima
 ## Current boundaries
 
 - A local TCP check connects to IPv4 loopback, sends no application data and does not authenticate a proxy. On Windows, remote quality checks require confirmation and send HTTPS requests through the selected local proxy to built-in destinations.
-- The Windows preview supports launching selected and saved programs. A tray shortcut can start several apps in one action. Graceful restart requires a separate confirmation and is limited to supported Discord and T3 Code builds. The preview leaves system proxy settings unchanged.
+- The Windows preview keeps launching and quitting separate. Tray shortcuts start apps that are closed. Quitting a verified Discord Stable or T3 Code (Beta) instance requires confirmation. Force quit is a separate action for one app at a time and can discard unsaved work. LapraShift leaves system proxy settings unchanged.
 - The optional [Chrome extension](docs/windows-preview.md#chrome-管理中心) can change the proxy for all regular windows in a profile. Disconnecting can leave that setting in place. Release control before disabling the extension. Tab titles, hostnames, protection rules and profile aliases can reveal private information.
 - [AI integrations](docs/ai-services.md#credentials) are optional. Review the recipient and input before sending. Windows Credential Manager holds app-managed keys. Pi uses its own authorization and may send a working directory containing your username.
 - Keep preferences, AI configuration files, backups, browser profiles, database files, screenshots and raw test output private. Preview the redacted summary before sharing it. Use synthetic data in test reports.
