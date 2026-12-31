@@ -12,6 +12,41 @@ async function json(file) {
 
 const registration = await json("../desktop/src-tauri/laprashift-chrome.json");
 
+function chromeVersion(version) {
+  // Chrome treats a missing fourth component as zero. Keep 0.4.0 above every RC.
+  if (version === "0.4.0") return "0.4.0.65535";
+  return version.replace(/-(preview|rc)\.(\d+)$/, (_, stage, n) => {
+    const number = Number(n);
+    assert.ok(number > 0 && number <= (stage === "preview" ? 10 : 65524), version);
+    return "." + (number + (stage === "rc" ? 10 : 0));
+  });
+}
+
+test("Chrome versions increase from previews through RCs, stable and the next patch", () => {
+  let previous = [0, 0, 0, 0];
+  for (const [release, expected] of [
+    ["0.4.0-preview.9", "0.4.0.9"],
+    ["0.4.0-preview.10", "0.4.0.10"],
+    ["0.4.0-rc.1", "0.4.0.11"],
+    ["0.4.0-rc.4", "0.4.0.14"],
+    ["0.4.0-rc.5", "0.4.0.15"],
+    ["0.4.0-rc.6", "0.4.0.16"],
+    ["0.4.0-rc.65524", "0.4.0.65534"],
+    ["0.4.0", "0.4.0.65535"],
+    ["0.4.1", "0.4.1"],
+  ]) {
+    const version = chromeVersion(release);
+    assert.equal(version, expected);
+    const parts = version.split(".").map(Number);
+    if (parts.length === 3) parts.push(0);
+    const first = parts.findIndex((part, i) => part !== previous[i]);
+    assert.ok(parts[first] > previous[first], release);
+    previous = parts;
+  }
+  assert.throws(() => chromeVersion("0.4.0-preview.11"), /preview\.11/);
+  assert.throws(() => chromeVersion("0.4.0-rc.65525"), /rc\.65525/);
+});
+
 test("manifest key, registered native origin and permission boundaries agree", async () => {
   const manifest = await json("../chrome-extension/manifest.json");
   const desktop = await json("../desktop/package.json");
@@ -19,7 +54,7 @@ test("manifest key, registered native origin and permission boundaries agree", a
   const id = digest.slice(0, 32).replace(/./g, h => String.fromCharCode(97 + parseInt(h, 16)));
   assert.deepEqual(registration.allowed_origins, ["chrome-extension://" + id + "/"]);
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, desktop.version.replace("-preview.", "."));
+  assert.equal(manifest.version, chromeVersion(desktop.version));
   assert.equal(manifest.version_name, desktop.version);
   assert.equal(manifest.incognito, "not_allowed");
   assert.deepEqual(manifest.permissions.sort(), ["nativeMessaging", "proxy", "storage"]);
@@ -186,6 +221,38 @@ test("only an explicit connection with a valid alias creates a native port, iden
   assert.deepEqual(f.actions, []);
 });
 
+test("missing tab access never opens a port and a timed-out host cannot affect a manual reconnect", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.api.permissions.granted = false;
+  const request = { action: "connect", alias: "工作", tabsEnabled: true };
+  const denied = await f.popup(request);
+  assert.equal(denied.state, "offline");
+  assert.equal(denied.notice, "permission");
+  assert.equal(f.ports.length, 0);
+
+  f.api.permissions.granted = true;
+  assert.equal((await f.popup(request)).state, "connecting");
+  const old = f.ports[0];
+  const id = f.profile().id;
+  t.mock.timers.tick(8000);
+  assert.equal(old.closed, true);
+  assert.equal((await f.status()).notice, "offline");
+  assert.equal(f.ports.length, 1);
+  await f.connect(false);
+  old.onMessage.fire({ type: "ready", session: 1 });
+  old.onMessage.fire({ type: "command", request: 1, revision: 1, kind: "newWindow" });
+  old.onDisconnect.fire();
+  t.mock.timers.tick(8000);
+  await setImmediate();
+  assert.equal((await f.status()).state, "connected");
+  assert.equal(f.profile().id, id);
+  assert.equal(f.profile().tabsEnabled, false);
+  assert.equal(f.api.permissions.granted, false);
+  assert.equal(f.ports.length, 2);
+  assert.deepEqual(f.actions, []);
+});
+
 test("ordinary windows only, safe titles, hostnames only, no paths, parameters or credentials", async t => {
   const f = fixture(t);
   f.windows.push(
@@ -297,6 +364,175 @@ test("window-only mode revokes either optional permission left over by itself", 
   }
 });
 
+test("window-only mode revokes access before identity storage and verifies removal", async t => {
+  const f = fixture(t);
+  const request = { action: "connect", alias: "QA", tabsEnabled: false };
+  f.api.storage.local.set = async () => { throw new Error("disk"); };
+  const result = await f.popup(request);
+  assert.equal(f.api.permissions.granted, false);
+  assert.equal(result.tabsEnabled, false);
+  assert.equal(result.state, "offline");
+  f.api.permissions.granted = true;
+  f.api.permissions.remove = async () => true;
+  const retained = await f.popup(request);
+  assert.equal(retained.notice, "permission");
+  assert.equal(retained.tabsEnabled, true);
+  assert.equal(retained.tabAccess, "granted");
+  assert.deepEqual(f.ports, []);
+});
+
+test("popup reports actual Chrome grants independently of session mode and native host errors", async t => {
+  const f = fixture(t);
+  await f.connect();
+  f.ports.at(-1).onDisconnect.fire();
+  for (const [names, access] of [
+    [[], "none"], [["tabs"], "partial"], [["tabGroups"], "partial"],
+    [["tabs", "tabGroups"], "granted"], [null, "unknown"],
+  ]) {
+    f.api.permissions.contains = async ({ permissions }) => permissions.every(name => names.includes(name));
+    const status = await f.status();
+    assert.equal(status.state, "offline");
+    assert.equal(status.notice, "offline");
+    assert.equal(status.tabAccess, access);
+  }
+});
+
+test("window-only startup waits for late permission removal before opening the native port", async t => {
+  for (const outcome of ["denied", "cancelled", "removed"]) {
+    const f = fixture(t);
+    const added = f.api.permissions.onAdded = event();
+    f.api.permissions.granted = false;
+    const windows = Promise.withResolvers();
+    const removal = Promise.withResolvers();
+    f.api.windows.getAll = () => windows.promise;
+    f.api.permissions.remove = () => removal.promise;
+    const connect = f.popup({ action: "connect", alias: "QA", tabsEnabled: false });
+    await setImmediate();
+    f.api.permissions.granted = true;
+    added.fire({ permissions: ["tabs", "tabGroups"] });
+    windows.resolve(f.windows);
+    await setImmediate();
+    assert.equal(f.ports.length, 0);
+    assert.deepEqual(f.frames, []);
+    if (outcome === "cancelled") {
+      await f.disconnect();
+      assert.equal((await connect).state, "offline");
+    }
+    f.api.permissions.granted = outcome === "denied";
+    removal.resolve(!f.api.permissions.granted);
+    const result = await connect;
+    await setImmediate();
+    assert.equal(f.ports.length, outcome === "removed" ? 1 : 0);
+    if (outcome === "denied") assert.equal(result.notice, "permission");
+  }
+});
+
+test("partial optional permissions keep their warning after a successful proxy release", async t => {
+  const f = fixture(t);
+  for (const retained of ["tabs", "tabGroups"]) {
+    f.api.permissions.contains = async ({ permissions }) => permissions.every(p => p === retained);
+    f.settings.levelOfControl = "controlled_by_this_extension";
+    assert.equal((await f.status()).notice, "permission");
+    const result = await f.popup({ action: "release" });
+    assert.equal(result.proxy.control, "available");
+    assert.equal(result.notice, "permission");
+    assert.equal((await f.status()).notice, "permission");
+  }
+});
+
+test("missing popup metadata cannot prevent disconnect or offline proxy release", async t => {
+  const f = fixture(t);
+  await f.connect();
+  await f.command("setProxy", { mode: "direct" });
+  const fail = async () => { throw new Error("private"); };
+  f.api.storage.local.get = f.api.permissions.contains = fail;
+  assert.equal((await f.status()).state, "connected");
+  const offline = await f.disconnect();
+  assert.equal(offline.state, "offline");
+  assert.equal(offline.proxy.control, "ours");
+  assert.ok(offline.notice);
+  assert.doesNotMatch(JSON.stringify(offline), /private/);
+  assert.equal((await f.popup({ action: "release" })).proxy.control, "available");
+  f.settings.get = fail;
+  assert.equal((await f.status()).state, "offline");
+});
+
+test("stalled popup metadata never hides the available proxy controls for a whole poll", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const get = f.api.storage.local.get;
+  const contains = f.api.permissions.contains;
+  const pending = Promise.withResolvers();
+  f.api.storage.local.get = f.api.permissions.contains = () => pending.promise;
+  f.settings.levelOfControl = "controlled_by_other_extensions";
+  const status = f.status();
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  const result = await status;
+  assert.equal(result.state, "offline");
+  assert.equal(result.proxy.control, "other");
+  assert.equal(result.notice, "permission");
+  f.api.storage.local.get = get;
+  f.api.permissions.contains = contains;
+  pending.resolve({ alias: "Old" });
+  await f.connect();
+  assert.equal((await f.status()).alias, "工作");
+});
+
+test("cancelling an issued identity write preserves the same profile ID on reconnect", async t => {
+  const f = fixture(t);
+  const pending = Promise.withResolvers();
+  const set = f.api.storage.local.set;
+  let firstId;
+  f.api.storage.local.set = async data => {
+    firstId = data.profileId;
+    await pending.promise;
+    return set(data);
+  };
+  const old = f.popup({ action: "connect", alias: "Old", tabsEnabled: true });
+  await setImmediate();
+  assert.ok(firstId);
+  assert.equal((await f.disconnect()).state, "offline");
+  assert.equal((await old).state, "offline");
+  f.api.storage.local.set = set;
+  const retry = f.connect();
+  await setImmediate();
+  assert.equal(f.ports.length, 0);
+  pending.resolve();
+  await retry;
+  assert.equal(f.ports.length, 1);
+  assert.deepEqual(f.local, { alias: "工作", profileId: firstId });
+});
+
+test("connection setup times out before opening a port and ignores late reads after reconnect", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [key, tabsEnabled] of [["getAll", true], ["get", true], ["contains", false]]) {
+    const f = fixture(t);
+    const source = { getAll: f.api.windows, get: f.api.storage.local, contains: f.api.permissions }[key];
+    const read = source[key];
+    const pending = Promise.withResolvers();
+    source[key] = (...args) => {
+      source[key] = read;
+      return pending.promise.then(() => read(...args));
+    };
+    const old = f.popup({ action: "connect", alias: "Old", tabsEnabled });
+    await setImmediate();
+    assert.equal((await f.status()).state, "connecting");
+    t.mock.timers.tick(8000);
+    await setImmediate();
+    assert.equal((await f.status()).state, "offline");
+    assert.equal((await old).state, "offline");
+    await f.connect();
+    pending.resolve();
+    await setImmediate();
+    assert.equal(f.local.alias, "工作");
+    assert.equal(f.ports.length, 1);
+    assert.equal(f.api.permissions.granted, true);
+    assert.equal((await f.status()).state, "connected");
+    await f.disconnect();
+  }
+});
+
 test("window or tab overflow rejects the entire snapshot, including in window-only mode", async t => {
   const f = fixture(t);
   f.windows.push(...Array.from({ length: 31 }, (_, i) => ({ ...f.windows[0], id: i + 10, tabs: [] })));
@@ -373,6 +609,90 @@ test("other extensions and policy win, external proxy details are not shared, fa
   await f.command("refresh");
   await f.command("setProxy", { mode: "direct" }, "verify");
   assert.doesNotMatch(JSON.stringify(f.frames), /private/);
+});
+
+test("offline release clears only our masked proxy so it cannot return when the other extension leaves", async t => {
+  const f = fixture(t);
+  await f.connect(false);
+  await f.command("setProxy", { mode: "local", port: 10808 });
+  // A higher-priority extension hides our setting without removing it.
+  const other = { levelOfControl: "controlled_by_other_extensions", value: { mode: "direct" } };
+  const get = f.settings.get;
+  f.settings.get = async () => other;
+  await f.command("refresh");
+  await f.command("setProxy", { mode: "direct" }, "blocked");
+  await f.command("setProxy", { mode: "release" }, "blocked");
+  f.ports[0].onDisconnect.fire();
+  const released = await f.popup({ action: "release" });
+  assert.equal(released.state, "offline");
+  assert.equal(released.notice, "released");
+  assert.deepEqual(released.proxy, { mode: "direct", port: null, control: "other" });
+  assert.deepEqual(f.actions.slice(1), [["clear", { scope: "regular_only" }]]);
+  f.settings.get = get;
+  assert.deepEqual((await f.status()).proxy, { mode: "system", control: "available", port: null });
+  f.settings.levelOfControl = "not_controllable";
+  assert.deepEqual(await f.popup({ action: "release" }), { error: "blocked" });
+  assert.equal(f.actions.length, 2);
+});
+
+test("proxy changes during window capture are rechecked even without a settings event", async t => {
+  for (const change of ["takeover", "value", "external"]) {
+    const f = fixture(t);
+    if (change === "external") f.settings.value = { mode: "pac_script", pacScript: { url: "https://private.example/a" } };
+    await f.connect();
+    const pending = Promise.withResolvers();
+    const get = f.api.windows.getAll;
+    f.api.windows.getAll = () => pending.promise;
+    const command = f.command("setProxy", { mode: "local", port: 10808 }, change === "takeover" ? "blocked" : "stale");
+    await setImmediate();
+    if (change === "takeover") f.settings.levelOfControl = "controlled_by_other_extensions";
+    if (change === "value") f.settings.value = { mode: "direct" };
+    if (change === "external") f.settings.value = { mode: "pac_script", pacScript: { url: "https://private.example/b" } };
+    f.api.windows.getAll = get;
+    pending.resolve(f.windows);
+    await command;
+    assert.deepEqual(f.actions, []);
+    assert.doesNotMatch(JSON.stringify(f.frames), /private/);
+  }
+});
+
+test("a disconnected command cannot write after its final proxy read", async t => {
+  const f = fixture(t);
+  await f.connect();
+  const get = f.settings.get;
+  const pending = Promise.withResolvers();
+  let reads = 0;
+  f.settings.get = options => ++reads === 2 ? pending.promise : get(options);
+  f.send({ type: "command", kind: "setProxy", mode: "direct", revision: 1, request: 1 });
+  await setImmediate();
+  assert.equal(reads, 2);
+  await f.disconnect();
+  await f.connect();
+  pending.resolve(await get({ incognito: false }));
+  await setImmediate();
+  assert.deepEqual(f.actions, []);
+});
+
+test("a takeover during set leaves no pending change under the winning proxy", async t => {
+  for (const existing of [null, { mode: "direct" }, { mode: "local", port: 18888 }]) {
+    const f = fixture(t);
+    await f.connect();
+    if (existing) await f.command("setProxy", existing);
+    const previous = structuredClone(f.settings.value);
+    const before = (await f.status()).proxy;
+    const set = f.settings.set;
+    const get = f.settings.get;
+    f.settings.set = async options => {
+      await set(options);
+      f.settings.get = async () => ({ levelOfControl: "controlled_by_other_extensions", value: { mode: "direct" } });
+    };
+    await f.command("setProxy", { mode: "local", port: 10808 }, "verify");
+    assert.equal(f.profile().proxy.control, "other");
+    assert.deepEqual(f.actions.filter(([action]) => action === "clear"), existing ? [] : [["clear", { scope: "regular_only" }]]);
+    f.settings.get = get;
+    assert.deepEqual(f.settings.value, previous);
+    assert.deepEqual((await f.status()).proxy, before);
+  }
 });
 
 test("protected or unknown tabs, the final tab, wrong window and multiple tab IDs never close or discard", async t => {
@@ -804,6 +1124,75 @@ test("offline release follows an actual proxy write and a disconnected waiter ne
   assert.deepEqual(f.actions.map(([name]) => name), ["set", "clear"]);
 });
 
+test("popup release bounds both reads without clearing after timeout or replaying a clear", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const stalled of ["before", "after"]) {
+    const f = fixture(t);
+    f.settings.levelOfControl = "controlled_by_this_extension";
+    await f.connect();
+    const pending = Promise.withResolvers();
+    const get = f.settings.get;
+    const original = await get({ incognito: false });
+    f.settings.get = options => stalled === "before" || f.actions.length ? pending.promise : get(options);
+    const release = f.popup({ action: "release" });
+    await setImmediate();
+    t.mock.timers.tick(1000);
+    f.settings.get = get;
+    assert.deepEqual(await Promise.race([release, setImmediate("stalled")]), { error: "verify" });
+    await f.command("refresh");
+    await f.command("setProxy", { mode: "direct" });
+    pending.resolve(original);
+    await setImmediate();
+    assert.deepEqual(f.actions.map(([name]) => name), stalled === "before" ? ["set"] : ["clear", "set"]);
+    assert.equal((await f.status()).proxy.control, "ours");
+  }
+});
+
+test("a poll with an old proxy reading cannot erase a later release confirmation", async t => {
+  const f = fixture(t);
+  f.settings.levelOfControl = "controlled_by_this_extension";
+  const pending = Promise.withResolvers();
+  const get = f.api.storage.local.get;
+  f.api.storage.local.get = () => pending.promise;
+  const poll = f.status();
+  await setImmediate();
+  f.api.storage.local.get = get;
+  assert.equal((await f.popup({ action: "release" })).notice, "released");
+  pending.resolve({});
+  const old = await poll;
+  assert.equal(old.proxy.control, "ours");
+  assert.notEqual(old.notice, "released");
+  assert.equal((await f.status()).notice, "released");
+  f.settings.levelOfControl = "controlled_by_this_extension";
+  assert.equal((await f.status()).notice, "");
+});
+
+test("an issued popup clear stays serialized while the user disconnects and reconnects", async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.settings.levelOfControl = "controlled_by_this_extension";
+  await f.connect();
+  const pending = Promise.withResolvers();
+  const clear = f.settings.clear;
+  f.settings.clear = async options => {
+    await pending.promise;
+    await clear(options);
+  };
+  const release = f.popup({ action: "release" });
+  await setImmediate();
+  t.mock.timers.tick(2000);
+  await f.disconnect();
+  await f.connect();
+  f.send({ type: "command", kind: "setProxy", mode: "direct", revision: 1, request: 1 });
+  await setImmediate();
+  assert.deepEqual(f.actions, []);
+  pending.resolve();
+  assert.notEqual((await release).notice, "released");
+  await setImmediate();
+  assert.deepEqual(f.actions.map(([name]) => name), ["clear"]);
+  assert.equal(f.frames.at(-1).error, "stale");
+});
+
 test("a popup release while a proxy command reads windows invalidates that command", async t => {
   const f = fixture(t);
   await f.connect();
@@ -898,6 +1287,44 @@ test("history clear is atomic and cannot invalidate another connection or cross 
   assert.deepEqual(f.actions, [["remove", 4]]);
 });
 
+test("disconnect releases organizer startup reads but waits for an issued history cleanup", async t => {
+  for (const block of ["organizationRules", "organizationHistory", "cleanup"]) {
+    const f = fixture(t);
+    f.local.organizationHistory = [null];
+    const pending = Promise.withResolvers();
+    const { get, set } = f.api.storage.local;
+    let waiting = false;
+    f.api.storage.local.get = key => {
+      if (String(key) !== block) return get(key);
+      waiting = true;
+      return pending.promise;
+    };
+    f.api.storage.local.set = async data => {
+      if (block === "cleanup" && data.organizationHistory) {
+        waiting = true;
+        await pending.promise;
+      }
+      return set(data);
+    };
+    const old = f.popup({ action: "connect", alias: "QA", tabsEnabled: true });
+    await setImmediate();
+    assert.equal(waiting, true);
+    await f.disconnect();
+    Object.assign(f.api.storage.local, { get, set });
+    const reconnect = f.connect();
+    await setImmediate();
+    assert.equal(f.ports.length, block === "cleanup" ? 0 : 1);
+    if (block === "cleanup") pending.resolve();
+    await reconnect;
+    await f.command("discardTab", { windowId: 2, tabIds: [4] });
+    if (block !== "cleanup") pending.resolve({ organizationHistory: [null] });
+    await old;
+    await setImmediate();
+    assert.equal(f.local.organizationHistory.length, 1);
+    assert.equal(f.ports.length, 1);
+  }
+});
+
 test("a restore never reloads a pending internal navigation or a tab with uncertain activity", async t => {
   for (const change of [{ pendingUrl: "chrome://settings/" }, { active: undefined }, { status: "loading" }]) {
     const f = fixture(t);
@@ -910,6 +1337,71 @@ test("a restore never reloads a pending internal navigation or a tab with uncert
     await f.command("restore", { entryId: id }, "stale");
     assert.equal(f.profile().organizer.history[0].expiresAt, null);
     assert.deepEqual(f.actions, [["discard", 4]]);
+  }
+});
+
+test("disconnect releases a stalled restore preflight or verification without replay or late writes", async t => {
+  for (const blockedRead of [2, 3]) {
+    const f = fixture(t);
+    f.api.tabs.reload = async id => {
+      f.actions.push(["reload", id]);
+      f.tabs[1].discarded = false;
+    };
+    await f.connect();
+    await f.command("discardTab", { windowId: 2, tabIds: [4] });
+    const { id } = f.profile().organizer.history[0];
+    const getAll = f.api.windows.getAll;
+    const pending = Promise.withResolvers();
+    let reads = 0;
+    f.api.windows.getAll = opts => ++reads === blockedRead ? pending.promise : getAll(opts);
+    f.send({ type: "command", kind: "restore", entryId: id, revision: f.profile().revision, request: 20 });
+    await setImmediate();
+    assert.equal(reads, blockedRead);
+    f.ports[0].onDisconnect.fire();
+    f.api.windows.getAll = getAll;
+    const reconnect = f.connect();
+    await setImmediate();
+    assert.equal(f.ports.length, 2);
+    await reconnect;
+    await f.command("clearHistory");
+    const count = f.frames.length;
+    pending.resolve(f.windows);
+    await setImmediate();
+    assert.equal(f.frames.length, count);
+    assert.deepEqual(f.local.organizationHistory, []);
+    assert.deepEqual(f.actions, blockedRead === 2 ? [["discard", 4]] : [["discard", 4], ["reload", 4]]);
+  }
+});
+
+test("reconnect still waits for an issued restore mutation or history write", async t => {
+  for (const block of ["reload", "save"]) {
+    const f = fixture(t);
+    await f.connect();
+    await f.command("discardTab", { windowId: 2, tabIds: [4] });
+    const { id } = f.profile().organizer.history[0];
+    const pending = Promise.withResolvers();
+    const set = f.api.storage.local.set;
+    f.api.tabs.reload = async id => {
+      f.actions.push(["reload", id]);
+      if (block === "reload") await pending.promise;
+      f.tabs[1].discarded = false;
+    };
+    f.api.storage.local.set = async data => {
+      if (data.organizationHistory) await pending.promise;
+      return set(data);
+    };
+    f.send({ type: "command", kind: "restore", entryId: id, revision: f.profile().revision, request: 20 });
+    await setImmediate();
+    assert.deepEqual(f.actions, [["discard", 4], ["reload", 4]]);
+    await f.disconnect();
+    const reconnect = f.connect();
+    await setImmediate();
+    assert.equal(f.ports.length, 1);
+    pending.resolve();
+    await reconnect;
+    assert.equal(f.profile().windows[1].tabs[1].discarded, false);
+    assert.equal(f.profile().organizer.history[0].status, block === "save" ? "restored" : "done");
+    assert.equal(f.profile().organizer.history[0].expiresAt, null);
   }
 });
 
@@ -988,6 +1480,61 @@ test("an unconfirmed browser mutation is reported as unknown with no recovery ti
   assert.equal(row.expiresAt, null);
 });
 
+test("a slow snapshot coalesces many throttle intervals into a single follow-up read", async t => {
+  const f = fixture(t);
+  await f.connect();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = Promise.withResolvers();
+  const initial = structuredClone(f.windows);
+  const getAll = f.api.windows.getAll;
+  let reads = 0;
+  f.api.windows.getAll = opts => ++reads === 1 ? pending.promise : getAll(opts);
+  for (let i = 0; i < 50; i++) {
+    f.tabs[1].title = "更新 " + i;
+    f.api.tabs.onUpdated.fire(4, { title: f.tabs[1].title });
+    t.mock.timers.tick(350);
+    await setImmediate();
+  }
+  assert.equal(reads, 1);
+  // An event in the next, incomplete interval is covered by the same follow-up.
+  f.api.tabs.onUpdated.fire(4, {});
+  pending.resolve(initial);
+  await setImmediate();
+  t.mock.timers.tick(350);
+  await setImmediate();
+  assert.equal(reads, 2);
+  assert.equal(f.frames.length, 2);
+  assert.equal(f.profile().windows[1].tabs[1].title, "更新 49");
+});
+
+test("a pending snapshot yields to commands before its follow-up and drops the follow-up on disconnect", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const disconnect of [false, true]) {
+    const f = fixture(t);
+    await f.connect();
+    const pending = Promise.withResolvers();
+    const getAll = f.api.windows.getAll;
+    const reads = [];
+    f.api.windows.getAll = opts => {
+      reads.push(f.actions.length);
+      return reads.length === 1 ? pending.promise : getAll(opts);
+    };
+    for (let i = 0; i < 3; i++) {
+      f.api.tabs.onUpdated.fire(4, {});
+      t.mock.timers.tick(350);
+      await setImmediate();
+    }
+    f.send({ type: "command", kind: "focusWindow", windowId: 2, revision: f.profile().revision, request: 20 });
+    if (disconnect) await f.disconnect();
+    pending.resolve(f.windows);
+    await setImmediate();
+    // Only the command's preflight runs between the stalled read and the focus operation.
+    assert.deepEqual(reads, disconnect ? [0] : [0, 0, 1, 1]);
+    assert.equal(f.frames.length, disconnect ? 1 : 3);
+    await f.disconnect();
+  }
+});
+
 test("rapid changes coalesce and disconnected changes do not publish", async t => {
   const f = fixture(t);
   await f.connect();
@@ -1002,4 +1549,73 @@ test("rapid changes coalesce and disconnected changes do not publish", async t =
   await f.disconnect();
   await setTimeout(430);
   assert.equal(f.frames.length, 2);
+});
+
+test("window-only sessions revoke late tab grants and leave unrelated permissions alone", async t => {
+  const f = fixture(t);
+  const added = f.api.permissions.onAdded = event();
+  const granted = new Set(["storage"]);
+  f.api.permissions.contains = async ({ permissions }) => permissions.every(p => granted.has(p));
+  f.api.permissions.remove = async ({ permissions }) => {
+    f.actions.push(permissions);
+    for (const name of permissions) granted.delete(name);
+    return true;
+  };
+  await f.connect(false);
+  granted.add("tabs").add("tabGroups");
+  added.fire({ permissions: ["tabs", "tabGroups", "storage"] });
+  await setImmediate();
+  assert.deepEqual(f.actions, [["tabs", "tabGroups"]]);
+  assert.deepEqual([...granted], ["storage"]);
+  assert.equal((await f.status()).state, "connected");
+  await f.disconnect();
+  granted.add("tabs").add("tabGroups");
+  added.fire({ permissions: ["tabs", "tabGroups"] });
+  await f.connect();
+  added.fire({ permissions: ["tabs", "tabGroups"] });
+  await setImmediate();
+  assert.equal(f.actions.length, 1);
+  assert.equal((await f.status()).tabsEnabled, true);
+});
+
+test("a delayed permission check cannot revoke grants after reconnecting in tab mode", async t => {
+  const f = fixture(t);
+  const added = f.api.permissions.onAdded = event();
+  await f.connect(false);
+  const pending = Promise.withResolvers();
+  const contains = f.api.permissions.contains;
+  f.api.permissions.granted = true;
+  f.api.permissions.contains = () => pending.promise;
+  added.fire({ permissions: ["tabs"] });
+  await setImmediate();
+  f.api.permissions.contains = contains;
+  await f.disconnect();
+  await f.connect();
+  pending.resolve(true);
+  await setImmediate();
+  assert.equal(f.api.permissions.granted, true);
+  assert.equal((await f.status()).state, "connected");
+});
+
+test("window-only sessions close on unverified or stalled late permission removal", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const stalled of [false, true]) {
+    const f = fixture(t);
+    const added = f.api.permissions.onAdded = event();
+    await f.connect(false);
+    const contains = f.api.permissions.contains;
+    const pending = Promise.withResolvers();
+    f.api.permissions.granted = true;
+    f.api.permissions.remove = async () => true;
+    if (stalled) f.api.permissions.contains = () => pending.promise;
+    added.fire({ permissions: ["tabs", "tabGroups"] });
+    await setImmediate();
+    if (stalled) t.mock.timers.tick(8000);
+    assert.equal(f.ports[0].closed, true);
+    f.api.permissions.contains = contains;
+    pending.resolve(true);
+    const status = await f.status();
+    assert.equal(status.notice, "permission");
+    assert.equal(status.tabsEnabled, true);
+  }
 });

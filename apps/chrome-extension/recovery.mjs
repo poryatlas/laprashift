@@ -109,8 +109,8 @@ export function createRecovery(api, onExpire = () => {}) {
       .catch(() => check(false, "storage"));
   }
 
-  async function load() {
-    const data = await api.storage.local.get([historyKey]).catch(() => check(false, "storage"));
+  async function load(read = task => task()) {
+    const data = await read(() => api.storage.local.get([historyKey])).catch(() => check(false, "storage"));
     if (disposed || data[historyKey] === undefined) return;
     const saved = data[historyKey];
     const now = Date.now();

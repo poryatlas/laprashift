@@ -127,10 +127,7 @@ fn run_tray() {
                     laprashift::exercise_tray(&window, |stage| {
                         let script =
                             format!("({})(0, false, '{stage}')", include_str!("native_smoke.js"));
-                        assert!(
-                            wait_ready(&window, &script, Instant::now()),
-                            "tray stage: {stage}"
-                        );
+                        assert!(wait_ready(&window, &script, None), "tray stage: {stage}");
                     });
                 }));
                 let _ = done.send(outcome.is_ok());
@@ -144,8 +141,13 @@ fn run_tray() {
 
 fn exercise_window(window: &WebviewWindow, port: u16, started: Instant) -> bool {
     let codex = cfg!(windows) && std::env::args().any(|arg| arg == "--check-running-codex");
-    let script = format!("({})({port}, {codex})", include_str!("native_smoke.js"));
-    let ready = wait_ready(window, &script, started);
+    let script = format!(
+        "({})({port}, {codex}, null, '{}')",
+        include_str!("native_smoke.js"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    // Only Windows has the dashboard, version label and setup guide.
+    let ready = wait_ready(window, &script, cfg!(windows).then_some(started));
     if !ready {
         let (tx, rx) = mpsc::channel();
         let stage = "document.querySelector('#app')?.dataset.page || 'start'";
@@ -160,14 +162,13 @@ fn exercise_window(window: &WebviewWindow, port: u16, started: Instant) -> bool 
     #[cfg(windows)]
     if ready {
         let mark = "(() => {document.querySelector('#app').dataset.draft='kept';return true})()";
-        if !wait_ready(window, mark, Instant::now()) {
+        if !wait_ready(window, mark, None) {
             return false;
         }
         laprashift::perf_tray(window);
-        thread::sleep(Duration::from_millis(1200));
         laprashift::perf_resume(window);
         let restored = "document.querySelector('#app')?.dataset.draft==='kept' && !!document.querySelector('#demo:enabled')";
-        if !wait_ready(window, restored, Instant::now()) {
+        if !wait_ready(window, restored, None) {
             return false;
         }
         assert!(!window.is_visible().unwrap() && !window.is_focused().unwrap());
@@ -176,7 +177,7 @@ fn exercise_window(window: &WebviewWindow, port: u16, started: Instant) -> bool 
     ready
 }
 
-fn wait_ready(window: &WebviewWindow, script: &str, started: Instant) -> bool {
+fn wait_ready(window: &WebviewWindow, script: &str, mut startup: Option<Instant>) -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         let (tx, rx) = mpsc::channel();
@@ -186,13 +187,31 @@ fn wait_ready(window: &WebviewWindow, script: &str, started: Instant) -> bool {
             eprintln!("WebView evaluation failed: {error}");
             return false;
         }
-        if let Ok(result) = rx.recv_timeout(Duration::from_secs(1)) {
-            match result.as_str() {
-                "true" => return true,
-                "1" => println!(
-                    "Hidden controls ready by {} ms (polling)",
-                    started.elapsed().as_millis()
-                ),
+        // The first usable screen returns 1 only once and advances the UI.
+        // Keep that callback alive until the overall deadline, even on slow hosts.
+        let timeout = if startup.is_some() {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            Duration::from_secs(1)
+        };
+        if let Ok(result) = rx.recv_timeout(timeout) {
+            match (result.as_str(), startup) {
+                (r#""version-mismatch""#, Some(_)) => {
+                    eprintln!("Embedded UI version does not match the native package");
+                    return false;
+                }
+                ("true", None) => return true,
+                ("true", Some(_)) => {
+                    eprintln!("Navigation completed without the initial controls timing");
+                    return false;
+                }
+                ("1", Some(started)) => {
+                    println!(
+                        "Hidden controls ready by {} ms (polling)",
+                        started.elapsed().as_millis()
+                    );
+                    startup = None;
+                }
                 _ => {}
             }
         }
@@ -221,7 +240,7 @@ fn run_perf() {
             thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let script = format!("({})({hidden})", include_str!("perf.js"));
-                    assert!(wait_ready(&window, &script, Instant::now()));
+                    assert!(wait_ready(&window, &script, None));
                     assert!(!window.is_visible().unwrap() && !window.is_focused().unwrap());
                     if hidden {
                         laprashift::perf_tray(&window);

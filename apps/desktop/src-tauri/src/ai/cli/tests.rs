@@ -90,7 +90,7 @@ fn catalog_keeps_only_verifiable_model_fields() {
 fn model_substitution_or_history_blocks_the_prompt() {
     let config = model(&sample()).unwrap();
     let state = json!({"model":sample(), "messageCount":0, "pendingMessageCount":0});
-    assert_eq!(verify(&state, &config), Ok(()));
+    assert_eq!(verify(&state, &config, None), Ok(()));
     for (key, value) in [
         ("provider", "other"),
         ("id", "other-model"),
@@ -99,7 +99,7 @@ fn model_substitution_or_history_blocks_the_prompt() {
     ] {
         let mut changed = state.clone();
         changed["model"][key] = value.into();
-        assert_eq!(verify(&changed, &config), Err("stale"));
+        assert_eq!(verify(&changed, &config, None), Err("stale"));
     }
     for (key, value) in [
         ("messageCount", json!(1)),
@@ -110,8 +110,63 @@ fn model_substitution_or_history_blocks_the_prompt() {
     ] {
         let mut changed = state.clone();
         changed[key] = value;
-        assert_eq!(verify(&changed, &config), Err("stale"));
+        assert_eq!(verify(&changed, &config, None), Err("stale"));
     }
+}
+
+#[test]
+fn thinking_levels_preserve_model_order_and_reject_invalid_data() {
+    assert_eq!(
+        parse_levels(&json!(["off", "high", "high", "new-level_2", "low"])).unwrap(),
+        ["off", "high", "new-level_2", "low"]
+    );
+    for empty in [json!([]), json!(["off"]), json!(["off", "off"])] {
+        assert!(parse_levels(&empty).unwrap().is_empty());
+    }
+    for bad in [
+        Value::Null,
+        json!("low"),
+        json!(["low", 2]),
+        json!(["low", "High"]),
+        json!(["low", "private detail"]),
+        json!(["x".repeat(33)]),
+    ] {
+        assert_eq!(parse_levels(&bad), Err("effort_unavailable"));
+    }
+    let mut levels: Vec<_> = (0..16).map(|n| format!("level{n}")).collect();
+    assert_eq!(parse_levels(&json!(levels)).unwrap(), levels);
+    levels.push("extra".into());
+    assert_eq!(parse_levels(&json!(levels)), Err("effort_unavailable"));
+}
+
+#[test]
+fn setting_effort_requires_exact_readback_and_an_unchanged_empty_session() {
+    let config = model(&sample()).unwrap();
+    let mut state = json!({"model":sample(), "messageCount":0});
+    assert_eq!(verify(&state, &config, Some("high")), Err("effort_changed"));
+    state["thinkingLevel"] = json!("medium");
+    assert_eq!(verify(&state, &config, Some("high")), Err("effort_changed"));
+    assert_eq!(verify(&state, &config, None), Ok(()));
+    state["thinkingLevel"] = json!("high");
+    assert_eq!(verify(&state, &config, Some("high")), Ok(()));
+    state["pendingMessageCount"] = json!(1);
+    assert_eq!(verify(&state, &config, Some("high")), Err("stale"));
+    state["pendingMessageCount"] = json!(0);
+    state["model"]["id"] = json!("substitute");
+    assert_eq!(verify(&state, &config, Some("high")), Err("stale"));
+}
+
+#[test]
+fn invalid_effort_or_non_pi_models_are_rejected_before_startup() {
+    let exe = Path::new("missing.exe");
+    let mut config = model(&sample()).unwrap();
+    assert_eq!(
+        complete(exe, &config, "task", "input", Some("--high"), || true),
+        Err("effort_changed")
+    );
+    assert_eq!(thinking_levels(exe, &config, || false), Err("cancelled"));
+    config.source = "custom".into();
+    assert_eq!(thinking_levels(exe, &config, || true), Err("stale"));
 }
 
 #[test]
@@ -132,8 +187,12 @@ fn provider_errors_only_expose_stable_categories() {
         ("Authentication failed", "pi_auth"),
         ("invalid_api_key", "pi_auth"),
         ("No API key found for provider fixture", "pi_auth"),
-        ("Invalid_request_error", "invalid"),
-        ("HTTP 422: private-detail", "invalid"),
+        ("Invalid_request_error", "provider_invalid"),
+        ("unsupported_parameter", "provider_invalid"),
+        ("400 Bad Request", "provider_invalid"),
+        ("405 Method Not Allowed", "provider_invalid"),
+        ("HTTP 422: private-detail", "provider_invalid"),
+        ("422 Unprocessable Entity", "provider_invalid"),
         ("HTTP/1.1 404", "not_found"),
         ("429 overloaded", "rate"),
         ("insufficient_quota", "rate"),
@@ -153,10 +212,28 @@ fn provider_errors_only_expose_stable_categories() {
     assert_eq!(answer(&message, &c), Err("rate"));
     message["errorMessage"] = json!({"statusCode":"401","message":"HTTP 503"});
     assert_eq!(answer(&message, &c), Err("pi_auth"));
+    message["errorMessage"] = json!({"statusCode":405,"message":"private-detail"});
+    assert_eq!(answer(&message, &c), Err("provider_invalid"));
     message["errorMessage"] = json!({"code":"model_not_found","message":"private-detail"});
     assert_eq!(answer(&message, &c), Err("not_found"));
     message["provider"] = "another".into();
-    assert_eq!(answer(&message, &c), Err("stale"));
+    assert_eq!(answer(&message, &c), Err("pi_mismatch"));
+}
+
+#[test]
+fn only_generic_pi_failures_before_the_prompt_are_startup_errors() {
+    assert_eq!(startup_error("pi"), "pi_start");
+    for code in [
+        "cancelled",
+        "timeout",
+        "pi_missing",
+        "pi_version",
+        "stale",
+        "protocol",
+        "pi_auth",
+    ] {
+        assert_eq!(startup_error(code), code);
+    }
 }
 
 #[test]
@@ -196,14 +273,78 @@ fn only_finished_text_reaches_the_caller() {
         "role":"assistant", "provider":"example", "model":"test/model-v1", "stopReason":"stop",
         "content":[{"type":"thinking","thinking":"ignored"}, {"type":"text","text":"ok"}]
     });
-    assert_eq!(answer(&message, &config).unwrap(), "ok");
+    assert_eq!(answer(&message, &config).unwrap(), json!({"text":"ok"}));
     message["stopReason"] = "length".into();
+    assert_eq!(
+        answer(&message, &config).unwrap(),
+        json!({"text":null,"truncated":true})
+    );
+    message["usage"] = json!({"output":128});
+    assert_eq!(
+        answer(&message, &config).unwrap(),
+        json!({"text":null,"truncated":true,"outputTokens":128})
+    );
+    message["stopReason"] = "toolUse".into();
     assert_eq!(answer(&message, &config), Err("protocol"));
     message["stopReason"] = "stop".into();
     message["content"][0]["type"] = "toolCall".into();
-    assert_eq!(answer(&message, &config), Err("protocol"));
+    assert_eq!(
+        answer(&message, &config).unwrap(),
+        json!({"text":null,"outputTokens":128})
+    );
+    message["usage"] = json!({"input":12,"output":3});
+    for content in [
+        json!([]),
+        json!([{"type":"thinking","thinking":"ignored"}]),
+        json!([{"type":"text","text":"x".repeat(65537)}]),
+    ] {
+        message["content"] = content;
+        assert_eq!(
+            answer(&message, &config).unwrap(),
+            json!({"text":null,"inputTokens":12,"outputTokens":3})
+        );
+    }
     message["provider"] = "other".into();
-    assert_eq!(answer(&message, &config), Err("stale"));
+    assert_eq!(answer(&message, &config), Err("pi_mismatch"));
+}
+
+#[test]
+fn pi_reports_only_known_safe_usage_fields() {
+    let config = model(&sample()).unwrap();
+    let mut message = json!({
+        "role":"assistant", "provider":"example", "model":"test/model-v1", "stopReason":"stop",
+        "content":[{"type":"text","text":"ok"}]
+    });
+    for (usage, expected) in [
+        (
+            json!({"input":12,"output":3,"cacheRead":40,"cacheWrite":2,"totalTokens":57}),
+            json!({"text":"ok","inputTokens":12,"outputTokens":3}),
+        ),
+        (
+            json!({"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0}),
+            json!({"text":"ok"}),
+        ),
+        (
+            json!({"input":12,"output":0}),
+            json!({"text":"ok","inputTokens":12,"outputTokens":0}),
+        ),
+        (
+            json!({"input":9_007_199_254_740_991_u64,"output":9_007_199_254_740_992_u64}),
+            json!({"text":"ok","inputTokens":9_007_199_254_740_991_u64}),
+        ),
+        (
+            json!({"input":-1,"output":5}),
+            json!({"text":"ok","outputTokens":5}),
+        ),
+        (json!({"input":"42","output":1.5}), json!({"text":"ok"})),
+        (
+            json!({"cacheRead":4,"totalTokens":12}),
+            json!({"text":"ok"}),
+        ),
+    ] {
+        message["usage"] = usage;
+        assert_eq!(answer(&message, &config).unwrap(), expected);
+    }
 }
 
 #[test]

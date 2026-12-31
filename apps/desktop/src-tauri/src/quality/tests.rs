@@ -11,6 +11,62 @@ fn local(interval: u16) -> Config {
     }
 }
 
+impl Session {
+    fn complete(&mut self, reading: Reading, journal: Option<&Journal>) {
+        if let Some(point) = self.accept(reading) {
+            let saved = journal.is_some_and(|db| db.record(&point).is_ok());
+            self.archived(point, saved);
+        }
+    }
+}
+
+#[test]
+fn delayed_archive_never_blocks_stop_or_loses_an_accepted_probe() {
+    for saved in [true, false] {
+        let svc = Service::default();
+        svc.lock().unwrap().view.current = Some(Session::new(
+            1,
+            Config {
+                archive: true,
+                ..local(30)
+            },
+        ));
+        let worker = svc.clone();
+        let (writing, wait) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.complete(1, Reading::empty(now(), Some("port_closed")), |_| {
+                writing.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(3)).unwrap();
+                saved
+            })
+        });
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(svc.0.inner.try_lock().is_ok());
+        assert!(svc.writing());
+        let before = svc.view().unwrap();
+        assert_eq!(before.current.unwrap().readings.len(), 1);
+        let stopped = svc.stop(1).unwrap().current.unwrap();
+        assert!(!stopped.running && stopped.probing && svc.archiving());
+        assert!(matches!(svc.clear(1), Err("quality_busy")));
+        assert!(matches!(
+            svc.start(local(0), Some(1), || {}, |_, _| unreachable!()),
+            Err("quality_busy")
+        ));
+        resume.send(()).unwrap();
+        assert!(!thread.join().unwrap().unwrap());
+        assert!(!svc.writing());
+        let done = svc.view().unwrap();
+        assert!(done.revision > before.revision);
+        let session = done.current.unwrap();
+        assert!(!session.running && !session.probing && !svc.archiving());
+        assert_eq!(session.readings.len(), 1);
+        assert_eq!(session.archive_error, !saved);
+        assert_eq!(session.recent.len(), usize::from(!saved));
+        assert!(svc.clear(1).unwrap().current.is_none());
+    }
+}
+
 pub(crate) fn rollover(journal: &Journal, archive: bool, start: u64) -> Recent {
     let service = Service::default();
     let mut session = Session::new(
@@ -316,6 +372,69 @@ fn delayed_wakeup_limits_missing_points_and_breaks_failure_streak() {
     }
     assert_eq!(s.events.len(), MAX_EVENTS);
     assert_eq!(s.readings.len(), MAX_READINGS);
+}
+
+#[test]
+fn freshness_boundary_also_applies_to_single_checks() {
+    for (end, missing) in [(99, true), (100, false), (30_099, false), (30_100, true)] {
+        let mut s = Session::new(1, local(0));
+        let reading = Reading::empty(100, Some("port_timeout")).at_completion(end);
+        s.finish(reading);
+        assert!(!s.running && !s.probing);
+        assert_eq!(s.readings[0].missing(), missing);
+        assert_eq!(s.readings[0].at, if missing { end } else { 100 });
+    }
+}
+
+#[test]
+fn suspended_probe_cannot_raise_or_clear_an_incident_after_resume() {
+    use crate::journal::Failure;
+
+    for (active_alert, rollback) in [(false, false), (true, false), (true, true)] {
+        let svc = Service::default();
+        let mut config = local(30);
+        config.target = Target::Microsoft;
+        config.archive = true;
+        let mut session = Session::new(1, config);
+        let started = if rollback {
+            now() + 3_600_000
+        } else {
+            now() - 3_600_000
+        };
+        let attempts = if active_alert { 3 } else { 2 };
+        for i in (1..=attempts).rev() {
+            session.finish(Reading::empty(started - i * 30_000, Some("timeout")));
+        }
+        assert_eq!(session.alert, active_alert);
+        svc.lock().unwrap().view.current = Some(session);
+        let mut stale = Reading::empty(started, (!active_alert).then_some("timeout"));
+        stale.tcp_ms = Some(1.0);
+        stale.elapsed_ms = Some(3_600_000.0);
+        stale.status = active_alert.then_some(200);
+        let mut saved = None;
+        let before = now();
+        assert!(svc
+            .complete(1, stale, |p| {
+                saved = Some(p.clone());
+                true
+            })
+            .unwrap());
+        let archived = saved.unwrap();
+        assert_eq!(archived.failure, Some(Failure::Missing));
+        assert!((before..=now()).contains(&archived.at));
+        assert!(archived.gap && !archived.alert && !archived.recovery);
+        assert!(archived.ms.is_none() && archived.status.is_none());
+        let mut current = svc.view().unwrap().current.unwrap();
+        assert_eq!(current.alert, active_alert);
+        assert_eq!(current.failures, 0);
+        assert_eq!(current.events.iter().filter(|e| e.kind == "gap").count(), 1);
+        assert!(current.readings.back().unwrap().tcp_ms.is_none());
+        let mut next = Reading::empty(archived.at + 30_000, None);
+        next.elapsed_ms = Some(20.0);
+        let fresh = current.accept(next).unwrap();
+        assert_eq!(fresh.recovery, active_alert);
+        assert!(!fresh.gap && !fresh.alert);
+    }
 }
 
 #[test]

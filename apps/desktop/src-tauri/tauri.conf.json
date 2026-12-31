@@ -36,6 +36,7 @@
             "allow-setup-discover",
             "allow-chrome-memory",
             "allow-ai-status",
+            "allow-ai-favorite",
             "allow-ai-pi-info",
             "allow-ai-pi-pick",
             "allow-ai-choices",

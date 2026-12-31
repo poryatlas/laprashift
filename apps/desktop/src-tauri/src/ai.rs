@@ -1,5 +1,7 @@
 //! Opt-in, one global model. No credentials in settings/exports or startup reads.
 mod cli;
+pub(crate) mod effort;
+pub(crate) mod favorites;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -99,6 +101,14 @@ pub(crate) struct Status {
     previous: Option<Config>,
     connection: Option<Config>,
     saved_bases: Vec<String>,
+    favorites: Vec<Config>,
+    inactive_favorites: Vec<usize>,
+    #[serde(skip)]
+    pi_exe: Option<PathBuf>,
+    library_revision: Option<u64>,
+    library_unavailable: bool,
+    #[serde(flatten)]
+    effort: effort::Info,
     cleanup_failed: bool,
 }
 impl Preferences {
@@ -148,6 +158,12 @@ impl Preferences {
             connection: self.connection,
             saved_bases: self.credentials.into_keys().collect(),
             cleanup_failed: false,
+            favorites: Vec::new(),
+            inactive_favorites: Vec::new(),
+            pi_exe: self.pi_exe,
+            library_revision: None,
+            library_unavailable: false,
+            effort: effort::Info::default(),
         }
     }
     fn check(&self, revision: u64) -> Result<()> {
@@ -157,27 +173,10 @@ impl Preferences {
         Ok(())
     }
     fn write(&self, path: &Path) -> Result<()> {
-        let data = serde_json::to_vec(self).map_err(|_| STORAGE)?;
-        if data.len() > 65536
-            || self.credentials.len() > 32
-            || self.revision >= 9_007_199_254_740_991
-        {
+        if self.credentials.len() > 32 || self.revision >= 9_007_199_254_740_991 {
             return Err(STORAGE);
         }
-        std::fs::create_dir_all(path.parent().ok_or(STORAGE)?).map_err(|_| STORAGE)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|_| STORAGE)?;
-        let result = f.write_all(&data).and_then(|_| f.sync_all());
-        drop(f);
-        if result.and_then(|_| std::fs::rename(&tmp, path)).is_err() {
-            let _ = std::fs::remove_file(tmp);
-            return Err(STORAGE);
-        }
-        Ok(())
+        write_record(path, self)
     }
     fn key<'a>(&self, config: &Config, key: &'a str) -> Result<Option<Cow<'a, str>>> {
         if config.auth != "bearer" {
@@ -279,6 +278,27 @@ impl Preferences {
         })
     }
 }
+fn write_record(path: &Path, value: &impl Serialize) -> Result<()> {
+    let data = serde_json::to_vec(value).map_err(|_| STORAGE)?;
+    if data.len() > 65536 {
+        return Err(STORAGE);
+    }
+    std::fs::create_dir_all(path.parent().ok_or(STORAGE)?).map_err(|_| STORAGE)?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|_| STORAGE)?;
+    let result = f.write_all(&data).and_then(|_| f.sync_all());
+    drop(f);
+    if result.and_then(|_| std::fs::rename(&tmp, path)).is_err() {
+        let _ = std::fs::remove_file(tmp);
+        return Err(STORAGE);
+    }
+    Ok(())
+}
+
 struct Job {
     ticket: String,
     stopped: Arc<AtomicBool>,
@@ -316,6 +336,7 @@ struct Service {
     job: Mutex<Option<Job>>,
     // Only CLI selections explicitly returned during this process may be applied.
     choices: Mutex<Catalog>,
+    discovery: Mutex<effort::Discovery>,
     workers: Arc<tokio::sync::Semaphore>,
 }
 pub(crate) fn install(app: &tauri::App, hidden: bool) {
@@ -331,6 +352,7 @@ pub(crate) fn install(app: &tauri::App, hidden: bool) {
         path,
         job: Mutex::new(None),
         choices: Mutex::new(Catalog::default()),
+        discovery: Mutex::new(effort::Discovery::default()),
         workers: Arc::new(tokio::sync::Semaphore::new(2)),
     });
 }
@@ -433,7 +455,7 @@ pub(crate) fn ai_pi_pick(
     let mut choices = service.choices.lock().map_err(|_| STORAGE)?;
     prefs.write(file)?;
     *choices = Catalog::default();
-    Ok(Some(prefs.status()))
+    Ok(Some(prefs.status().with_library(file)))
 }
 
 #[tauri::command]
@@ -445,7 +467,8 @@ pub(crate) fn ai_status(window: WebviewWindow) -> Result<Status> {
     if service.path.is_none() {
         return Ok(Preferences::default().status());
     }
-    Ok(Preferences::read(path(&service)?)?.status())
+    let file = path(&service)?;
+    Ok(Preferences::read(file)?.status().with_library(file))
 }
 #[tauri::command]
 pub(crate) fn ai_save(
@@ -467,7 +490,12 @@ pub(crate) fn ai_save(
     if let Some(c) = &config {
         approve_candidate(&service, &mut prefs, c)?
     }
-    prefs.apply(file, revision, config, &key)
+    if !key.is_empty() {
+        *service.discovery.lock().map_err(|_| STORAGE)? = effort::Discovery::default();
+    }
+    Ok(prefs
+        .apply(file, revision, config, &key)?
+        .with_library(file))
 }
 // Saving a receiver before model discovery must never require a network
 // request or replace the globally selected model or its rollback entry.
@@ -487,7 +515,12 @@ pub(crate) fn ai_save_connection(
         return Err("busy");
     }
     let file = path(&service)?;
-    Preferences::read(file)?.persist(file, revision, Some(config), &key, false)
+    if !key.is_empty() {
+        *service.discovery.lock().map_err(|_| STORAGE)? = effort::Discovery::default();
+    }
+    Ok(Preferences::read(file)?
+        .persist(file, revision, Some(config), &key, false)?
+        .with_library(file))
 }
 #[tauri::command]
 pub(crate) fn ai_forget(window: WebviewWindow, revision: u64, base_url: String) -> Result<Status> {
@@ -500,7 +533,10 @@ pub(crate) fn ai_forget(window: WebviewWindow, revision: u64, base_url: String) 
         return Err("busy");
     }
     let file = path(&service)?;
-    Preferences::read(file)?.forget(file, revision, &base_url)
+    *service.discovery.lock().map_err(|_| STORAGE)? = effort::Discovery::default();
+    Ok(Preferences::read(file)?
+        .forget(file, revision, &base_url)?
+        .with_library(file))
 }
 #[tauri::command]
 pub(crate) fn ai_cancel(window: WebviewWindow, ticket: String) -> Result<()> {
@@ -610,7 +646,17 @@ pub(crate) async fn ai_choices(
     .await
 }
 
+#[cfg(test)]
 fn exchange(prefs: &Preferences, r: &Exchange, active: &dyn Fn() -> bool) -> Result<Value> {
+    exchange_observed(prefs, r, active, |_| {})
+}
+
+fn exchange_observed(
+    prefs: &Preferences,
+    r: &Exchange,
+    active: &dyn Fn() -> bool,
+    observe: impl FnOnce(&Value),
+) -> Result<Value> {
     let c = &r.config;
     c.validate(r.task == "models")?;
     if let Some(revision) = r.revision {
@@ -629,14 +675,14 @@ fn exchange(prefs: &Preferences, r: &Exchange, active: &dyn Fn() -> bool) -> Res
         if prefs.approved_pi.as_deref() != Some(location.exe()?) {
             return Err("stale");
         }
-        let answer = cli::complete(
+        return cli::complete(
             location.exe()?,
             c,
             r.system()?,
             &r.input.as_ref().ok_or("invalid")?.to_string(),
+            r.effort.as_deref(),
             active,
-        )?;
-        return Ok(Value::String(answer));
+        );
     }
     let api = if body.is_none() { "models" } else { &c.api };
     let response = transport::request(
@@ -647,6 +693,10 @@ fn exchange(prefs: &Preferences, r: &Exchange, active: &dyn Fn() -> bool) -> Res
         c.proxy_port,
         active,
     )?;
+    observe(&response);
+    if api != "models" {
+        return Ok(protocol::reported_completion(api, &response));
+    }
     protocol::extract(api, &response)
 }
 #[tauri::command]
@@ -655,9 +705,41 @@ pub(crate) async fn ai_exchange(window: WebviewWindow, request: Exchange) -> Res
         let mut prefs = Preferences::read(path(service)?)?;
         if request.revision.is_none() {
             approve_candidate(service, &mut prefs, &request.config)?
+        } else {
+            favorites::authorize(path(service)?, &mut prefs, &request)?;
         }
-        let response = exchange(&prefs, &request, active);
-        if request.config.source == "pi" && response == Err("stale") && active() {
+        let mut request = request;
+        let file = path(service)?;
+        service
+            .discovery
+            .lock()
+            .map_err(|_| STORAGE)?
+            .prepare(file, &mut request)?;
+        let mut hints = None;
+        let response = exchange_observed(&prefs, &request, active, |reply| {
+            if request.task == "models" {
+                // A draft credential may belong to another account. Never share
+                // its discovery metadata with saved tasks or future requests.
+                hints = Some(if request.key.is_empty() {
+                    effort::Discovery::from_list(&request.config, reply)
+                } else {
+                    effort::Discovery::default()
+                });
+            }
+        });
+        if let Some(discovery) = hints {
+            let result = discovery.listing(response?);
+            let mut cache = service.discovery.lock().map_err(|_| STORAGE)?;
+            if !active() {
+                return Err("cancelled");
+            }
+            *cache = discovery;
+            return Ok(result);
+        }
+        if request.config.source == "pi"
+            && matches!(response, Err("stale" | "pi_mismatch"))
+            && active()
+        {
             service.choices.lock().map_err(|_| STORAGE)?.models.clear();
         }
         response

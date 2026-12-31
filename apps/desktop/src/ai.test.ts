@@ -1,7 +1,8 @@
 import { beforeEach, expect, it, vi } from 'vitest'
+import { aiUsage, clearAiUsage } from './aiUsage'
 import {
   aiChoices, aiError, analyzeAi, cancelAi, classifyAi, listModels, pickPi, readPiInfo, saveAi, saveAiConnection, testModel,
-  type AiConfig, type AiStatus,
+  effortOptions, saveFavorite, type AiConfig, type AiStatus,
 } from './ai'
 
 const call = vi.hoisted(() => vi.fn())
@@ -13,6 +14,59 @@ const metrics = { scope: 'chrome' as const, minutes: 1, startMiB: 25, endMiB: 50
 const group = { name: '文档', ids: [1, 2] }
 const monitorAnswer = { deltaGB: 1.4, cpuPercent: null, cause: null }
 beforeEach(() => { call.mockReset().mockResolvedValue(undefined) })
+
+it('explicitly binds one-off tasks to the selected model and library version without changing settings', async () => {
+  const choice: AiConfig = { ...config, baseUrl: 'https://api.openai.com/v1', model: 'gpt-5', proxyPort: 10808 }
+  const saved = { ...state, libraryRevision: 8, favorites: [choice] }
+  const selected = { ...saved, current: choice, effort: 'medium' as const }
+  const draft = { ...choice, key: 'excluded', preferred: true }
+  call.mockResolvedValueOnce(saved).mockResolvedValueOnce({ text: JSON.stringify({ groups: [group] }), inputTokens: 10 })
+  await saveFavorite(saved, draft, false)
+  expect(call.mock.calls[0]).toEqual(['ai_favorite', { config: choice, revision: 3, libraryRevision: 8, remove: false }])
+  await classifyAi(selected, tabs)
+  expect(call.mock.calls[1][1].request).toMatchObject({
+    config: choice, task: 'tabs', revision: 3, libraryRevision: 8, effort: 'medium', key: '',
+  })
+  expect(saved.current).toBe(config)
+  for (const c of [{ ...choice, baseUrl: config.baseUrl }, { ...choice, model: 'gpt-5-pro' }]) {
+    expect(effortOptions(c)).toEqual([])
+    await expect(classifyAi({ ...selected, current: c }, tabs)).rejects.toBe('invalid')
+  }
+  expect(call).toHaveBeenCalledTimes(2)
+})
+
+it('counts validated replies, tracks partial usage and excludes local rejections and model lists', async () => {
+  clearAiUsage()
+  call.mockResolvedValueOnce(['test'])
+  await listModels(config, '')
+  for (const problem of ['busy', 'stale', 'hidden', 'vault', 'missing_key', 'pi_start']) {
+    call.mockRejectedValueOnce(problem)
+    await expect(classifyAi(state, tabs)).rejects.toBe(problem)
+  }
+  expect(aiUsage.value.calls).toBe(0)
+  call.mockResolvedValueOnce({ text: null, inputTokens: 13 })
+    .mockResolvedValueOnce({ text: '{}', outputTokens: 2 })
+    .mockResolvedValueOnce({ text: JSON.stringify({ groups: [group] }), inputTokens: 15, outputTokens: 7 })
+  await expect(classifyAi(state, tabs)).rejects.toBe('protocol')
+  await expect(classifyAi(state, tabs)).rejects.toBe('protocol')
+  expect(await classifyAi(state, tabs)).toEqual([group])
+  expect(aiUsage.value).toMatchObject({ calls: 3, succeeded: 1, inputTokens: 28, outputTokens: 9, inputReports: 2, outputReports: 2 })
+})
+
+it('retains counts for a truncated reply and stops subsequent checks', async () => {
+  clearAiUsage()
+  call.mockResolvedValueOnce({ text: 'OK', truncated: true, inputTokens: 12, outputTokens: 256 })
+  const result = await testModel(config, '', true)
+  expect(result.map(row => row.status)).toEqual(['failed', 'skipped', 'skipped'])
+  expect(result[0].reason).toContain('输出上限')
+  expect(call).toHaveBeenCalledTimes(1)
+  expect(aiUsage.value).toMatchObject({ calls: 1, succeeded: 0, inputTokens: 12, outputTokens: 256 })
+  for (const error of ['provider_invalid', 'pi_mismatch']) {
+    call.mockRejectedValueOnce(error)
+    await expect(classifyAi(state, tabs)).rejects.toBe(error)
+  }
+  expect(aiUsage.value).toMatchObject({ calls: 3, succeeded: 0, inputReports: 1, outputReports: 1 })
+})
 
 it('separates connection storage from model activation and passes the selected proxy through every exchange', async () => {
   const model = { ...config, proxyPort: 10808 }

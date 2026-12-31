@@ -13,8 +13,8 @@ function valid(rule) {
       rule.scope === "page" && typeof rule.hash === "string" && /^[a-f0-9]{64}$/.test(rule.hash));
 }
 
-export async function loadProtection(api) {
-  const saved = await api.storage.local.get(key).catch(() => check(false, "storage"));
+export async function loadProtection(api, read = task => task()) {
+  const saved = await read(() => api.storage.local.get(key)).catch(() => check(false, "storage"));
   const store = saved[key] === undefined ? { salt: crypto.randomUUID(), rules: [] } : saved[key];
   check(typeof store?.salt === "string" && uuid.test(store.salt), "storage");
   const { salt } = store;
@@ -70,14 +70,14 @@ export async function loadProtection(api) {
     check(tab.host && !tab.loading && !tab.discarded, "protected");
     check(rules.length < limit, "full");
     const scope = kind === "protectSite" ? "site" : "page";
-    const hash = scope === "page" ? await fingerprint(snapshot.privateState.get(tab.id).url) : null;
+    const hash = scope === "page" ? await read(() => fingerprint(snapshot.privateState.get(tab.id).url)) : null;
     check(!rules.some(r => r.scope === scope && r.host === tab.host && r.hash === hash), "protected");
     const rule = { id: crypto.randomUUID(), at: Date.now(), scope, host: tab.host, hash };
     return save([rule, ...rules], guard);
   }
   return {
     list: () => rules.map(({ id, at, scope, host }) => ({ id, at, scope, host })),
-    protectedUrl: async url => !!(await match(url)).protection,
+    protectedUrl: async url => !!(await read(() => match(url))).protection,
     annotate, update,
   };
 }

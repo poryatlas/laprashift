@@ -149,6 +149,25 @@ pub(crate) fn install(app: &tauri::App, hidden: bool) {
 }
 
 impl Journal {
+    #[cfg(feature = "native-smoke")]
+    pub(crate) fn perf_archive(&self) -> impl FnOnce() -> usize {
+        // Only the hidden fixture has no user path. Use a new file inside
+        // the sampler-owned profile, never the desktop archive.
+        assert!(self.root.is_none());
+        let folder = PathBuf::from(std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").unwrap());
+        let path = folder.join("perf-quality.sqlite3");
+        std::fs::File::create_new(&path).expect("expected a fresh performance profile");
+        self.lock().unwrap().archive = store::Archive::new(Some(path.clone()));
+        move || {
+            let (points, truncated) = store::Archive::new(Some(path)).read(0, now()).unwrap();
+            assert!(!truncated && !points.is_empty());
+            assert!(points
+                .iter()
+                .all(|point| point.failure.is_none() && !point.gap));
+            points.len()
+        }
+    }
+
     fn new(root: Option<PathBuf>) -> Self {
         let archive =
             store::Archive::new(root.as_ref().map(|path| path.join("quality-v1.sqlite3")));
@@ -220,15 +239,18 @@ impl Journal {
         }
     }
     fn export(&self, token: u64) -> Result<String> {
-        let s = self.lock()?;
-        let text = &s
+        // Validate and copy the exact preview before starting file I/O.
+        // A slow sync must not block unrelated recording or status reads.
+        let text = self
+            .lock()?
             .previews
             .iter()
             .find(|(id, _)| *id == token)
             .ok_or(CHANGED)?
-            .1;
+            .1
+            .clone();
         let root = self.root.as_deref().ok_or(EXPORT)?;
-        write_report(root, text, now(), token)
+        write_report(root, &text, now(), token)
     }
 }
 
@@ -341,10 +363,9 @@ pub(crate) async fn journal_history(window: WebviewWindow, hours: u32) -> Result
         // Capture invalidation before reading any source. Never keep the
         // archive locked while calling back into the quality or flow engine.
         let epoch = journal.lock()?.epoch;
+        let (at, flows) = traffic::events(window.app_handle(), hours);
         let recent = window.state::<quality::Service>().recent()?;
-        let at = now();
         let (mut view, probes) = journal.collect(at, hours, recent)?;
-        let flows = traffic::events(window.app_handle(), at, hours);
         view.build(hours, probes, flows);
         visible(&window)?;
         view.token = journal.lock()?.preview(epoch, view.report.clone())?;

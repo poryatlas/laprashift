@@ -1,7 +1,7 @@
 use super::*;
 use super::{
     meter::{Bytes, OTHER},
-    source::{Flow, Frame},
+    source::{Flow, Frame, Identity},
 };
 use crate::windows_snapshot::Sample;
 use std::sync::mpsc;
@@ -41,7 +41,7 @@ fn data(n: u64) -> Frame {
         down: bytes * 2,
     };
     Frame {
-        server: 19,
+        identity: Identity::new(19),
         up: n * 100,
         down: n * 200,
         flows: vec![
@@ -76,6 +76,44 @@ fn obs(at: u64) -> Observations {
 fn tick(meter: &mut Meter, index: u64, frame: Option<Frame>) -> Bucket {
     let at = START + index * 5000;
     meter.tick(at, PORT, 5000, frame, obs(at))
+}
+
+// Drive both real stores on the same synthetic timeline, without changing
+// the system clock or starting the normal background recording services.
+pub(crate) fn replay_history(
+    path: &std::path::Path,
+    hours: u64,
+    mut on_tick: impl FnMut(u64, u64),
+) {
+    let ticks = hours * 720;
+    let mut store = Store::new(Some(path.to_owned()));
+    store.prepare(START).unwrap();
+    let mut meter = Meter::default();
+    let mut tracker = Tracker::new(vec![app()], 0);
+    let mut draft = None;
+    for i in 0..ticks {
+        let mut row = tick(&mut meter, i, Some(data(i + 1)));
+        tracker.update(&mut row, None, 5000, 0);
+        store.save(&mut draft, &row).unwrap();
+        on_tick(i, row.last);
+    }
+    drop(store);
+    let mut reopened = Store::new(Some(path.to_owned()));
+    let end = START + (ticks - 1) * 5000;
+    let history = reopened
+        .read(
+            end,
+            Query {
+                hours: 168,
+                ..query()
+            },
+        )
+        .unwrap();
+    assert!(!history.truncated);
+    assert_eq!(u64::from(history.count), ticks);
+    assert_eq!(history.valid + 1, history.count);
+    assert_eq!(history.core.unwrap().up, (ticks - 1) * 100);
+    assert_eq!(reopened.read(end, query()).unwrap().count, 720);
 }
 
 #[test]
@@ -177,7 +215,7 @@ fn rates_keep_one_byte_per_minute_distinct_from_zero_and_missing_time() {
 fn suspend_restart_missing_and_rollback_never_produce_catch_up_bytes() {
     let mut m = Meter::default();
     let mut restarted = data(101);
-    restarted.server = 8;
+    restarted.identity = Identity::new(8);
     for (at, frame) in [
         (0, Some(data(10))),
         (1, None),
@@ -193,6 +231,59 @@ fn suspend_restart_missing_and_rollback_never_produce_catch_up_bytes() {
         assert_eq!(row.apps[&app()].memory_count, 1);
     }
     assert_eq!(tick(&mut m, 6, Some(data(104))).core.up, 100);
+}
+
+#[test]
+fn optional_listener_timeouts_preserve_core_and_route_deltas() {
+    let mut m = Meter::default();
+    for (i, listener) in [None, Some(41), None, Some(41), None, None, Some(41)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut frame = data(i as u64 + 10);
+        frame.identity.listener = listener;
+        let row = tick(&mut m, i as u64, Some(frame));
+        if i == 0 {
+            assert_eq!(row.valid, 0);
+            continue;
+        }
+        assert_eq!((row.valid, row.gap, row.elapsed), (1, false, 5000));
+        assert_eq!(row.core, Bytes { up: 100, down: 200 });
+        assert_eq!(row.apps[&app()].matched, 1);
+        let direct = row.routes.iter().find(|r| r.node == "DIRECT").unwrap();
+        assert_eq!(direct.bytes, Bytes { up: 10, down: 20 });
+    }
+}
+
+#[test]
+fn changed_listener_or_process_resets_even_with_increasing_counters() {
+    let mut m = Meter::default();
+    for (i, (process, listener, valid)) in [
+        (19, Some(41), 0),
+        (19, Some(42), 0),
+        (19, None, 1),
+        (19, None, 1),
+        (19, Some(43), 0),
+        (19, Some(43), 1),
+        (20, None, 0),
+        (20, Some(44), 1),
+        ((1u64 << 63) | 7, None, 0),
+        ((1u64 << 63) | 8, None, 0),
+        (20, None, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut frame = data(i as u64 + 10);
+        frame.identity = Identity { process, listener };
+        let row = tick(&mut m, i as u64, Some(frame));
+        assert_eq!(row.valid, valid, "frame {i}");
+        if valid == 0 {
+            assert!(row.gap);
+            assert_eq!(row.core, Bytes::default());
+            assert!(row.routes.iter().all(|r| r.bytes == Bytes::default()));
+        }
+    }
 }
 
 #[test]
@@ -276,6 +367,38 @@ fn invalid_options_and_sensitive_node_never_reach_disk() {
     row.routes[0].node = "http://private.invalid/".into();
     assert_eq!(db.save(&mut None, &row), Err("traffic_damaged"));
     assert_eq!(db.read(START, query()).unwrap().count, 0);
+}
+
+#[test]
+fn stop_during_commit_keeps_last_view_and_does_not_restart_the_recorder() {
+    let svc = Service::new(Store::memory());
+    {
+        let mut s = svc.lock().unwrap();
+        s.view.id = 1;
+        s.view.interval = 5;
+        s.view.running = true;
+    }
+    let first = tick(&mut Meter::default(), 0, Some(data(10)));
+    let mut db = svc.history().unwrap();
+    let running = svc
+        .commit_sample(first, None, 0, 10, |bucket| {
+            assert!(svc.0.state.try_lock().is_ok());
+            assert!(svc.writing());
+            assert_eq!(svc.view()?.at, 0);
+            assert!(matches!(
+                svc.watch(1, app(), None, false),
+                Err("traffic_busy")
+            ));
+            let stopped = svc.stop(1)?;
+            assert!(!stopped.running && stopped.stopping);
+            assert!(svc.check(stopped.revision).is_err());
+            db.save(&mut None, bucket)
+        })
+        .unwrap();
+    assert!(!running);
+    assert!(!svc.writing());
+    assert_eq!(db.read(START, query()).unwrap().count, 1);
+    assert_eq!(svc.view().unwrap().at, 0);
 }
 
 #[test]
@@ -406,7 +529,7 @@ fn installed_read_only_flow_history() {
         }
         let start = Instant::now();
         let frame = source::read(PORT).unwrap();
-        let server = frame.server;
+        let server = frame.identity.history_key();
         let at = now();
         let obs = Observations::read(std::slice::from_ref(&entry), PORT);
         let mut bucket = m.tick(at, PORT, 5000, Some(frame), obs);

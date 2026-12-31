@@ -2,6 +2,14 @@ use super::*;
 use serde_json::{json, Value};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
+mod reconnect;
+
+#[test]
+#[ignore = "isolated Chrome for Testing only, with the packaged sibling connector"]
+fn isolated_cft_reconnect() {
+    run(reconnect::verify());
+}
+
 #[test]
 fn chrome_commands_are_enabled_for_the_main_window() {
     let config: Value = serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();

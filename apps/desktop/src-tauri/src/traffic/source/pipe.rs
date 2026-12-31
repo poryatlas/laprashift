@@ -1,4 +1,4 @@
-use super::{config, http, Clients, Result, IDENTITY, OWNER, PIPE, TIMEOUT};
+use super::{config, http, Clients, Identity, Result, IDENTITY, OWNER, PIPE, TIMEOUT};
 use crate::windows_snapshot::read_tcp_tables;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{offset_of, size_of};
@@ -100,7 +100,7 @@ impl Request {
 }
 
 pub(super) struct Response {
-    pub(super) server: u64,
+    pub(super) identity: Identity,
     pub(super) clients: Clients,
     pub(super) body: Vec<u8>,
 }
@@ -385,16 +385,16 @@ pub(super) fn fetch(
     })
     .map_err(|_| OWNER)?;
     let clients = clients.ok_or(OWNER)?;
-    let mut server = incarnation(pid);
+    let mut identity = Identity::new(incarnation(pid));
     let pending = match request {
-        Request::Connections if !verified(server) => optional_identity(pid, port),
-        Request::Proxies(_) if !verified(server) => {
-            server = listener_identity(pid, port).unwrap_or(server);
+        Request::Connections if !verified(identity.process) => optional_identity(pid, port),
+        Request::Proxies(_) if !verified(identity.process) => {
+            identity.listener = listener_identity(pid, port);
             None
         }
         _ => None,
     };
-    request.check(server)?;
+    request.check(identity.history_key())?;
     if transfer(&pipe, deadline, Operation::Write(request))? != request.bytes().len() {
         return Err(PIPE);
     }
@@ -404,14 +404,12 @@ pub(super) fn fetch(
             .saturating_duration_since(Instant::now())
             .saturating_sub(Duration::from_millis(150))
             .min(Duration::from_millis(35));
-        if let Ok(Some(key)) = rx.recv_timeout(budget) {
-            server = key;
-        }
+        identity.listener = rx.recv_timeout(budget).ok().flatten();
     }
     drop(pipe);
     remaining(deadline)?;
     Ok(Response {
-        server,
+        identity,
         clients,
         body,
     })
@@ -454,9 +452,14 @@ mod tests {
             ..Default::default()
         };
         let key = listener_key(17, 10808, &[v4], &[]).unwrap();
-        let request = Request::Proxies(key);
+        let mut identity = Identity::new(17);
+        identity.listener = Some(key);
+        let request = Request::Proxies(identity.history_key());
         assert!(verified(key));
         assert_eq!(request.check(key), Ok(()));
+        let missed = Identity::new(17).history_key();
+        assert_eq!(request.check(missed), Err(IDENTITY));
+        assert_eq!(Request::Proxies(missed).check(key), Err(IDENTITY));
         let restarted = MIB_TCPROW_OWNER_MODULE {
             liCreateTimestamp: 101,
             ..v4

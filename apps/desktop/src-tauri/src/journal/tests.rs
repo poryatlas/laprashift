@@ -174,6 +174,40 @@ fn point(at: u64) -> Probe {
 }
 
 #[test]
+#[ignore = "accelerated 48-hour replay, writes two temporary SQLite archives"]
+fn two_days_of_monitoring_survive_reopen() {
+    const HOURS: u64 = 48;
+    let dir = Scratch::new();
+    let journal = Journal::new(Some(dir.0.clone()));
+    let start = std::time::Instant::now();
+    crate::traffic::tests::replay_history(&dir.0.join("traffic-v1.sqlite3"), HOURS, |i, at| {
+        assert_eq!(at, AT + i * 5000);
+        if i % 6 == 0 {
+            let mut probe = point(at);
+            probe.first = i == 0;
+            journal.record(&probe).unwrap();
+        }
+        if (i + 1) % 720 == 0 {
+            println!(
+                "replayed_hours={} elapsed_ms={}",
+                (i + 1) / 720,
+                start.elapsed().as_millis()
+            );
+        }
+    });
+    drop(journal);
+    let reopened = Journal::new(Some(dir.0.clone()));
+    let end = AT + HOURS * 3_600_000 - 1;
+    let (rows, cut) = reopened.lock().unwrap().archive.read(AT, end).unwrap();
+    assert!(!cut);
+    assert_eq!(rows.len() as u64, HOURS * 120);
+    for (i, probe) in rows.iter().enumerate() {
+        assert_eq!(probe.at, AT + i as u64 * 30_000);
+        assert_eq!(probe.first, i == 0);
+    }
+}
+
+#[test]
 fn interrupted_writes_recover_both_histories_and_clear_independently() {
     use crate::traffic::tests::recovery;
     use rusqlite::Connection;

@@ -1,5 +1,5 @@
 import {
-  capture, changeProxy, check, errorCode, execute, readProxy, stamp,
+  capture, check, errorCode, execute, readProxy, recheckProxy, releaseProxy, stamp,
   tabPermissions, validName, validSequence,
 } from "./profile.mjs";
 import { loadProtection } from "./protection.mjs";
@@ -7,11 +7,14 @@ import { createRecovery } from "./recovery.mjs";
 
 const nativeHost = "io.github.poryatlas.laprashift";
 const identityKeys = ["profileId", "alias"];
+const connectionTimeout = 8000;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export function createBridge(api) {
   let active = null;
   let notice = "";
+  let releaseRevision = 0;
+  const setupWrites = { tail: Promise.resolve() };
   const proxyWrites = { tail: Promise.resolve() };
   const organizerWrites = { tail: Promise.resolve() };
 
@@ -23,16 +26,51 @@ export function createBridge(api) {
     return next;
   }
 
+  // The organizer queue runs one operation at a time. Disconnect can stop
+  // waiting for its current read, but never skip a tab mutation or a write.
+  async function organizerRead(connection, read) {
+    check(active === connection, "unavailable");
+    const stopped = new Promise(resolve => { connection.cancelRead = resolve; });
+    try {
+      const result = await Promise.race([read(), stopped]);
+      check(active === connection, "unavailable");
+      return result;
+    } finally {
+      connection.cancelRead = null;
+    }
+  }
+
   function stop(connection, reason = "") {
     if (!connection || active !== connection) return;
     active = null;
     notice = reason;
     clearTimeout(connection.timeout);
     clearTimeout(connection.throttle);
+    connection.cancelSetup?.();
+    connection.cancelRead?.();
     connection.key = undefined;
     connection.recovery?.dispose();
     for (const remove of connection.listeners) remove();
     connection.port?.disconnect();
+  }
+
+  function requestPublish(connection) {
+    if (active !== connection || !connection.ready) return;
+    if (connection.publishPending) {
+      connection.publishDirty = true;
+      return;
+    }
+    connection.publishPending = true;
+    queue(connection, async () => {
+      // Changes before the read starts are already covered. Put any follow-up
+      // behind commands received while the read was in flight.
+      clearTimeout(connection.throttle);
+      connection.throttle = null;
+      connection.publishDirty = false;
+      await publish(connection);
+      connection.publishPending = false;
+      if (connection.publishDirty) requestPublish(connection);
+    }).catch(error => stop(connection, errorCode(error)));
   }
 
   function observe(connection) {
@@ -46,8 +84,7 @@ export function createBridge(api) {
       if (connection.throttle) return;
       connection.throttle = setTimeout(() => {
         connection.throttle = null;
-        if (active !== connection || !connection.ready) return;
-        queue(connection, () => publish(connection)).catch(error => stop(connection, errorCode(error)));
+        requestPublish(connection);
       }, 350);
     }
 
@@ -107,7 +144,7 @@ export function createBridge(api) {
           // preflight. Repeat only the read, never the mutation.
           for (let i = 0; i < 3; i++) {
             const changes = connection.changes;
-            const current = await capture(api, connection);
+            const current = await organizerRead(connection, () => capture(api, connection));
             guard();
             if (verifying || changes === connection.changes) return current;
           }
@@ -150,6 +187,10 @@ export function createBridge(api) {
         return execute(api, connection, snapshot, message, guard, progress);
       };
       if (writing) {
+        guard();
+        // Do not hold up offline release if this final read stalls. apply()
+        // checks the connection and event counter again just before writing.
+        await recheckProxy(api, snapshot);
         guard();
         // An intervening release invalidates the profile read above, even
         // when Chrome has not delivered the settings change event yet.
@@ -199,7 +240,7 @@ export function createBridge(api) {
       clearTimeout(connection.timeout);
       connection.ready = true;
       // A change may have arrived while waiting for desktop acknowledgement.
-      queue(connection, () => publish(connection)).catch(e => stop(connection, errorCode(e)));
+      requestPublish(connection);
       return;
     }
     if (!connection.ready || message?.type !== "command" || !validSequence(message.request)) {
@@ -213,6 +254,71 @@ export function createBridge(api) {
     queue(connection, () => command(connection, message)).catch(error => stop(connection, errorCode(error)));
   }
 
+  async function grantedPermissions() {
+    const names = tabPermissions.permissions;
+    const enabled = await Promise.all(names.map(name => api.permissions.contains({ permissions: [name] })));
+    return names.filter((_, i) => enabled[i]);
+  }
+
+  function enforceWindowOnly(connection) {
+    const checks = { tail: Promise.resolve() };
+    connection.permissionChecks = checks;
+    async function revoke() {
+      if (active !== connection) return;
+      const permissions = await grantedPermissions();
+      if (active !== connection || !permissions.length) return;
+      const removed = await queue(setupWrites, () =>
+        active === connection && api.permissions.remove({ permissions }));
+      if (active !== connection) return;
+      check(removed && !(await grantedPermissions()).length, "permission");
+    }
+
+    // Chrome can finish granting a cancelled popup request after this new
+    // session starts. Listen before the first read and serialize later checks.
+    const added = api.permissions.onAdded;
+    if (added) {
+      const onAdded = ({ permissions }) => {
+        if (!permissions?.some(name => tabPermissions.permissions.includes(name))) return;
+        const timer = setTimeout(() => stop(connection, "permission"), connectionTimeout);
+        queue(checks, revoke).catch(() => stop(connection, "permission")).finally(() => clearTimeout(timer));
+      };
+      added.addListener(onAdded);
+      connection.listeners.push(() => added.removeListener(onAdded));
+    }
+    return queue(checks, revoke);
+  }
+
+  async function prepare(connection) {
+    // A cancelled read can be abandoned. A permission removal or identity
+    // write already issued to Chrome must finish before a new attempt reads it.
+    await setupWrites.tail;
+    if (active !== connection) return;
+    if (!connection.tabsEnabled) {
+      await enforceWindowOnly(connection);
+      if (active !== connection) return;
+    }
+    const { profileId } = await api.storage.local.get(identityKeys).catch(() => check(false, "identity"));
+    if (active !== connection) return;
+    connection.id = uuid.test(profileId) ? profileId : crypto.randomUUID();
+    await queue(setupWrites, () => active === connection &&
+      api.storage.local.set({ profileId: connection.id, alias: connection.alias }))
+      .catch(() => check(false, "identity"));
+    if (active !== connection) return;
+    if (connection.tabsEnabled) {
+      await queue(organizerWrites, async () => {
+        if (active !== connection) return;
+        const read = task => organizerRead(connection, task);
+        connection.protection = await loadProtection(api, read);
+        if (active !== connection) return;
+        connection.recovery = createRecovery(api, () => requestPublish(connection));
+        await connection.recovery.load(read);
+      });
+    }
+    if (active !== connection) return;
+    observe(connection);
+    return capture(api, connection);
+  }
+
   async function connect({ alias, tabsEnabled }) {
     check(!active, "busy");
     check(validName(alias) && typeof tabsEnabled === "boolean", "alias");
@@ -222,36 +328,25 @@ export function createBridge(api) {
     };
     active = connection;
     notice = "";
+    const cancelled = new Promise(resolve => { connection.cancelSetup = resolve; });
+    connection.timeout = setTimeout(() => stop(connection, "timeout"), connectionTimeout);
     try {
-      const { profileId } = await api.storage.local.get(identityKeys);
+      const snapshot = await Promise.race([prepare(connection), cancelled]);
       if (active !== connection) return;
-      connection.id = uuid.test(profileId) ? profileId : crypto.randomUUID();
-      await api.storage.local.set({ profileId: connection.id, alias: connection.alias });
-      if (active !== connection) return;
-      if (tabsEnabled) {
-        await queue(organizerWrites, async () => {
+      // Grants may have arrived during capture or another revocation. Check
+      // the queue again in the same turn that opens the native port.
+      const checks = connection.permissionChecks;
+      if (checks) {
+        let pending;
+        do {
+          pending = checks.tail;
+          await Promise.race([pending, cancelled]);
           if (active !== connection) return;
-          connection.protection = await loadProtection(api);
-          if (active !== connection) return;
-          connection.recovery = createRecovery(api, () => {
-            if (active === connection && connection.ready) {
-              queue(connection, () => publish(connection)).catch(e => stop(connection, errorCode(e)));
-            }
-          });
-          await connection.recovery.load();
-        });
-      } else {
-        const permissions = [];
-        for (const name of tabPermissions.permissions) {
-          if (await api.permissions.contains({ permissions: [name] })) permissions.push(name);
-        }
-        if (active !== connection) return;
-        if (permissions.length) check(await api.permissions.remove({ permissions }), "permission");
+        } while (pending !== checks.tail);
       }
-      if (active !== connection) return;
-      observe(connection);
-      const { profile } = await capture(api, connection);
-      if (active !== connection) return;
+      connection.cancelSetup = null;
+      clearTimeout(connection.timeout);
+      const { profile } = snapshot;
       const port = api.runtime.connectNative(nativeHost);
       connection.port = port;
       port.onDisconnect.addListener(() => {
@@ -260,7 +355,7 @@ export function createBridge(api) {
         stop(connection, "offline");
       });
       port.onMessage.addListener(message => receive(connection, message));
-      connection.timeout = setTimeout(() => stop(connection, "offline"), 8000);
+      connection.timeout = setTimeout(() => stop(connection, "offline"), connectionTimeout);
       port.postMessage({ type: "snapshot", profile });
       connection.sent = profile.revision;
     } catch (error) {
@@ -268,16 +363,42 @@ export function createBridge(api) {
     }
   }
 
+  // Finish before the next popup poll, even when one source never responds.
+  async function statusRead(read) {
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); });
+    try {
+      return await Promise.race([read(), timeout]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const popupProxy = () => statusRead(() => readProxy(api));
+
   async function status() {
-    const [{ alias }, proxy, granted] = await Promise.all([
-      api.storage.local.get(identityKeys), readProxy(api), api.permissions.contains(tabPermissions),
+    const before = releaseRevision;
+    const [identity, proxy, permissions] = await Promise.all([
+      statusRead(() => api.storage.local.get(identityKeys)),
+      popupProxy(),
+      statusRead(grantedPermissions),
     ]);
-    if (notice === "released" && proxy.control === "ours") notice = "";
+    const granted = permissions?.length === tabPermissions.permissions.length;
+    const warning = !proxy ? "verify" : !permissions || (permissions.length && !granted) ? "permission" :
+      !identity ? "identity" : "";
+    // A poll may have read the old proxy before a clear completed. Only a
+    // sample started after that clear can display or retire its confirmation.
+    const staleRelease = notice === "released" && before !== releaseRevision;
+    if (!staleRelease && notice === "released" && (warning || proxy.control === "ours")) notice = "";
     return {
-      alias: active?.alias ?? alias ?? "",
+      alias: active?.alias ?? (identity ? identity.alias ?? "" : null),
       state: active ? (active.ready ? "connected" : "connecting") : "offline",
-      tabsEnabled: active?.tabsEnabled ?? granted,
-      proxy, notice,
+      tabsEnabled: active?.tabsEnabled ?? (permissions ? granted : null),
+      // Selected mode may differ from Chrome's grants during or after a failed change.
+      tabAccess: !permissions ? "unknown" : granted ? "granted" : permissions.length ? "partial" : "none",
+      proxy, notice: staleRelease ? warning : notice || warning,
     };
   }
 
@@ -287,12 +408,21 @@ export function createBridge(api) {
         case "status": break;
         case "connect": await connect(message); break;
         case "disconnect": stop(active); break;
-        case "release":
+        case "release": {
+          const connection = active;
           await queue(proxyWrites, async () => {
-            await changeProxy(api, await readProxy(api), "release");
-            notice = "released";
+            // Bound only reads. Never abandon an issued clear or let a late
+            // preflight continue into a write after the queue moves on.
+            const current = await popupProxy();
+            check(current, "verify");
+            await releaseProxy(api, current, popupProxy);
+            if (active === connection) {
+              releaseRevision++;
+              notice = "released";
+            }
           });
           break;
+        }
         default: check(false);
       }
       return await status();

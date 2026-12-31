@@ -21,8 +21,29 @@ const TIMEOUT: &str = "traffic_timeout";
 const PAYLOAD: &str = "traffic_payload";
 const BUDGET: Duration = Duration::from_millis(1200);
 
+#[derive(Clone, Copy)]
+pub(super) struct Identity {
+    pub(super) process: u64,
+    pub(super) listener: Option<u64>,
+}
+
+impl Identity {
+    pub(super) fn new(process: u64) -> Self {
+        Self {
+            process,
+            listener: None,
+        }
+    }
+
+    // Only the current request's observations can authorize a history read.
+    // A bare PID is rejected by delays() and by the pipe before writing.
+    pub(super) fn history_key(self) -> u64 {
+        self.listener.unwrap_or(self.process)
+    }
+}
+
 pub(super) struct Frame {
-    pub(super) server: u64,
+    pub(super) identity: Identity,
     pub(super) up: u64,
     pub(super) down: u64,
     pub(super) flows: Vec<Flow>,
@@ -46,7 +67,7 @@ pub(super) fn read(port: u16) -> Result<Frame> {
     static GATE: Mutex<()> = Mutex::new(());
     bounded(&GATE, port, move |name, deadline| {
         let response = pipe::fetch(name, port, pipe::Request::Connections, deadline)?;
-        payload::decode(&response.body, port, response.server, &response.clients)
+        payload::decode(&response.body, port, response.identity, &response.clients)
     })
 }
 
@@ -126,10 +147,11 @@ fn live_verge_delays() {
         .map(|f| f.node)
         .filter(|node| history::eligible(node))
         .collect();
-    let verified = pipe::verified(frame.server);
+    let server = frame.identity.history_key();
+    let verified = pipe::verified(server);
     println!("verified={verified} nodes={}", nodes.len());
     let nodes: Vec<_> = nodes.into_iter().collect();
-    let values = delays(10808, frame.server, super::now(), &nodes);
+    let values = delays(10808, server, super::now(), &nodes);
     if !verified && !nodes.is_empty() {
         assert!(matches!(values, Err(IDENTITY)));
     } else {

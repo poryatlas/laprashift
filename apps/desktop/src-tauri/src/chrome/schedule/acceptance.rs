@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::time::{sleep, timeout};
 
 #[test]
-#[ignore = "two real quarter-hour intervals, isolated Chrome for Testing only"]
+#[ignore = "isolated Chrome for Testing only, up to four real quarter-hour intervals"]
 fn isolated_cft_schedule() {
     let exe = std::env::current_exe().unwrap();
     assert_eq!(exe.file_name().unwrap(), "LapraShift.exe");
@@ -18,7 +18,7 @@ fn isolated_cft_schedule() {
         .to_string_lossy()
         .starts_with("LapraShift-soak-"));
     let mode = std::env::var("LAPRASHIFT_CFT_SOAK").unwrap();
-    assert!(matches!(mode.as_str(), "quick" | "realtime"));
+    assert!(matches!(mode.as_str(), "quick" | "realtime" | "hour"));
 
     run(async {
         let svc = Service::default();
@@ -103,7 +103,8 @@ fn isolated_cft_schedule() {
             tokio::spawn(async move { repeat(&client, &gate, token, interval, cancel).await })
         });
         let mut last = None;
-        for round in 1..=2 {
+        let rounds = if mode == "hour" { 4 } else { 2 };
+        for round in 1..=rounds {
             if quick {
                 svc.lock()
                     .unwrap()

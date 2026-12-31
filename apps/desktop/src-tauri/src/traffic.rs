@@ -95,6 +95,7 @@ struct State {
     tracker: Tracker,
     view: View,
     exiting: bool,
+    writing: bool,
 }
 
 #[derive(Clone)]
@@ -135,6 +136,9 @@ impl Service {
     fn view(&self) -> Result<View> {
         Ok(self.lock()?.view.clone())
     }
+    pub(crate) fn writing(&self) -> bool {
+        self.lock().is_ok_and(|s| s.writing)
+    }
     fn check(&self, revision: u64) -> Result<()> {
         let s = self.lock()?;
         if s.exiting || s.view.running || s.view.stopping {
@@ -170,6 +174,7 @@ impl Service {
                 }))
                 .unwrap_or(Err("check_failed"));
                 if let Ok(mut s) = service.lock() {
+                    s.writing = false;
                     s.view.running = false;
                     s.view.stopping = false;
                     s.view.routes.clear();
@@ -218,32 +223,17 @@ impl Service {
                 state.tracker.generation
             };
             let begin = Instant::now();
-            let (mut point, error) = sample(&mut meter);
+            let (point, error) = sample(&mut meter);
             let sampling_ms = begin.elapsed().as_millis() as u64;
             {
                 // Acquire the database before state. A long range query must
                 // never block Stop or a tray status refresh on the UI thread.
                 let mut db = self.history()?;
-                let mut s = self.lock()?;
-                if !s.view.running {
+                if !self.commit_sample(point, error, generation, sampling_ms, |point| {
+                    db.save(&mut draft, point)
+                })? {
                     return Ok(());
                 }
-                s.tracker
-                    .update(&mut point, error, period.as_millis() as u64, generation);
-                let writing = Instant::now();
-                db.save(&mut draft, &point)?;
-                s.tracker.health.writing_ms = writing.elapsed().as_millis() as u64;
-                s.tracker.health.sampling_ms = sampling_ms;
-                s.view.health = s.tracker.health.clone();
-                let v = &mut s.view;
-                v.at = point.last;
-                v.elapsed = point.elapsed;
-                v.core_rate = point.core.rate(point.elapsed);
-                v.partial =
-                    point.truncated || (point.valid != 0 && point.gap) || point.apps.len() < v.apps;
-                v.error = error;
-                v.routes = point.routes;
-                v.revision += 1;
             }
             publish();
             let delay = period
@@ -259,6 +249,46 @@ impl Service {
                 return Ok(());
             }
         }
+    }
+
+    fn commit_sample(
+        &self,
+        mut point: Bucket,
+        error: Option<&'static str>,
+        generation: u64,
+        sampling_ms: u64,
+        save: impl FnOnce(&Bucket) -> Result<()>,
+    ) -> Result<bool> {
+        {
+            let mut s = self.lock()?;
+            if !s.view.running {
+                return Ok(false);
+            }
+            let period = u64::from(s.view.interval) * 1000;
+            s.tracker.update(&mut point, error, period, generation);
+            s.writing = true;
+        }
+        // The worker still owns the database, but the shell can inspect and
+        // stop the recorder while SQLite syncs this already accepted tick.
+        let writing = Instant::now();
+        save(&point)?;
+        let mut s = self.lock()?;
+        s.writing = false;
+        if !s.view.running {
+            return Ok(false);
+        }
+        s.tracker.health.writing_ms = writing.elapsed().as_millis() as u64;
+        s.tracker.health.sampling_ms = sampling_ms;
+        s.view.health = s.tracker.health.clone();
+        let v = &mut s.view;
+        v.at = point.last;
+        v.elapsed = point.elapsed;
+        v.core_rate = point.core.rate(point.elapsed);
+        v.partial = point.truncated || (point.valid != 0 && point.gap) || point.apps.len() < v.apps;
+        v.error = error;
+        v.routes = point.routes;
+        v.revision += 1;
+        Ok(true)
     }
 
     fn stop(&self, id: u32) -> Result<View> {
@@ -279,6 +309,9 @@ impl Service {
         let mut s = self.lock()?;
         if !s.view.running || s.view.id != id || s.exiting {
             return Err("traffic_changed");
+        }
+        if s.writing {
+            return Err("traffic_busy");
         }
         s.tracker.watch(app, node, direct)?;
         s.view.health = s.tracker.health.clone();
@@ -425,7 +458,7 @@ pub(crate) async fn traffic_start(
                     Observations::default()
                 };
                 let error = frame.as_ref().err().copied();
-                let server = frame.as_ref().ok().map(|f| f.server);
+                let server = frame.as_ref().ok().map(|f| f.identity.history_key());
                 let mut bucket = meter.tick(
                     at,
                     fixed.port,

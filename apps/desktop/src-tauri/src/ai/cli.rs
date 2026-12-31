@@ -1,5 +1,5 @@
 //! Short-lived Pi RPC clients. No shell, persisted sessions or changes to Pi's model settings.
-use super::{identifier, transport, Config, Result};
+use super::{effort::valid_level, identifier, transport, Config, Result};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -35,6 +35,8 @@ const FLAGS: &[&str] = &[
 ];
 const MAX_LINE: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+// Older Pi versions may persist set_thinking_level in the user's settings.
+const SESSION_THINKING_VERSION: &str = "1.12.0";
 
 fn local(path: &Path) -> bool {
     let mut parts = path.components();
@@ -349,6 +351,7 @@ pub(super) fn version(exe: &Path, active: &dyn Fn() -> bool) -> Result<String> {
 struct Rpc {
     input: SyncSender<Vec<u8>>,
     output: Receiver<Result<Vec<u8>>>,
+    session_thinking: bool,
     _child: Owned,
     _dir: Workdir,
 }
@@ -385,6 +388,7 @@ impl Rpc {
         Ok(Self {
             input,
             output,
+            session_thinking: version == SESSION_THINKING_VERSION,
             _child: child,
             _dir: dir,
         })
@@ -394,16 +398,29 @@ impl Rpc {
         serde_json::from_slice(&budget.next(&self.output)?).map_err(|_| "protocol")
     }
 
-    fn call(&self, budget: &Budget<'_>, command: &str, message: Option<String>) -> Result<Value> {
+    fn call(
+        &self,
+        budget: &Budget<'_>,
+        command: &str,
+        argument: Option<(&str, &str)>,
+    ) -> Result<Value> {
         let mut request = json!({"id":command, "type":command});
-        if let Some(text) = message {
-            request["message"] = text.into();
+        if let Some((key, value)) = argument {
+            request[key] = value.into();
         }
         let mut line = serde_json::to_vec(&request).map_err(|_| "protocol")?;
         line.push(b'\n');
         budget.check()?;
-        self.input.try_send(line).map_err(|_| "pi")?;
-        let response = self.read(budget)?;
+        self.input.try_send(line).map_err(|_| "pi_start")?;
+        let mut response = self.read(budget)?;
+        // Pi 1.12 emits this event before acknowledging a change. A no-op
+        // can go straight to the response. Still require the matching ACK.
+        if command == "set_thinking_level" && response["type"] == "thinking_level_changed" {
+            if response["level"] != request["level"] {
+                return Err("effort_changed");
+            }
+            response = self.read(budget)?;
+        }
         if response["type"] != "response"
             || response["id"] != command
             || response["command"] != command
@@ -411,9 +428,33 @@ impl Rpc {
             return Err("protocol");
         }
         if response["success"] != true {
-            return Err(provider_error(&response["error"]));
+            return Err(match command {
+                "get_available_thinking_levels" => "effort_unavailable",
+                "set_thinking_level" => "effort_changed",
+                _ => provider_error(&response["error"]),
+            });
         }
         Ok(response)
+    }
+
+    fn verified(exe: &Path, config: &Config, budget: &Budget<'_>) -> Result<Self> {
+        if config.source != "pi" || config.validate(false).is_err() {
+            return Err("stale");
+        }
+        let rpc = Self::start(exe, Some(config), budget).map_err(startup_error)?;
+        let response = rpc.call(budget, "get_state", None).map_err(startup_error)?;
+        verify(&response["data"], config, None)?;
+        Ok(rpc)
+    }
+
+    fn levels(&self, budget: &Budget<'_>) -> Result<Vec<String>> {
+        if !self.session_thinking {
+            return Err("effort_unavailable");
+        }
+        let response = self.call(budget, "get_available_thinking_levels", None)?;
+        let levels = parse_levels(&response["data"]["levels"])?;
+        budget.check()?;
+        Ok(levels)
     }
 }
 
@@ -471,7 +512,39 @@ pub(super) fn list(exe: &Path, active: impl Fn() -> bool) -> Result<Vec<Choice>>
     Ok(configs)
 }
 
-fn verify(state: &Value, config: &Config) -> Result<()> {
+fn parse_levels(value: &Value) -> Result<Vec<String>> {
+    let mut levels = Vec::new();
+    for row in value.as_array().ok_or("effort_unavailable")? {
+        let level = row
+            .as_str()
+            .filter(|s| valid_level(s))
+            .ok_or("effort_unavailable")?;
+        if !levels.contains(&level) {
+            if levels.len() == 16 {
+                return Err("effort_unavailable");
+            }
+            levels.push(level);
+        }
+    }
+    if levels == ["off"] {
+        levels.clear();
+    }
+    Ok(levels.into_iter().map(str::to_owned).collect())
+}
+
+pub(super) fn thinking_levels(
+    exe: &Path,
+    config: &Config,
+    active: impl Fn() -> bool,
+) -> Result<Vec<String>> {
+    let budget = Budget {
+        active: &active,
+        until: Instant::now() + Duration::from_secs(20),
+    };
+    Rpc::verified(exe, config, &budget)?.levels(&budget)
+}
+
+fn verify(state: &Value, config: &Config, effort: Option<&str>) -> Result<()> {
     let m = model(&state["model"]).ok_or("stale")?;
     if m != *config
         || state["messageCount"].as_u64() != Some(0)
@@ -481,6 +554,9 @@ fn verify(state: &Value, config: &Config) -> Result<()> {
         || state["isCompacting"] == true
     {
         return Err("stale");
+    }
+    if effort.is_some_and(|level| state["thinkingLevel"] != level) {
+        return Err("effort_changed");
     }
     Ok(())
 }
@@ -493,7 +569,7 @@ fn http_error(status: u64) -> Option<&'static str> {
         402 | 429 => Some("rate"),
         404 => Some("not_found"),
         408 | 504 => Some("timeout"),
-        400 | 405 | 422 => Some("invalid"),
+        400 | 405 | 422 => Some("provider_invalid"),
         500..=599 => Some("server"),
         _ => None,
     }
@@ -517,7 +593,8 @@ fn provider_error(error: &Value) -> &'static str {
             r"|\bprovider\s+error\s*\(([45][0-9]{2})\)",
             r"|^\s*([45][0-9]{2})(?:\s*$|\s*[:{]|\s+(?:unauthorized|forbidden|invalid|",
             r"(?:401|403) invalid token|access denied|permission denied|you do not have (?:permission|access)|",
-            r"overloaded|bad request|too many requests|not found|internal server error|",
+            r"overloaded|bad request|method not allowed|unprocessable (?:entity|content)|",
+            r"too many requests|not found|internal server error|",
             r"service unavailable|gateway timeout|request timeout)\b)",
         ))
         .unwrap()
@@ -570,7 +647,7 @@ fn provider_error(error: &Value) -> &'static str {
     } else if contains(&["model not found", "unknown model", "unknown provider"]) {
         "not_found"
     } else if contains(&["bad request", "invalid request", "unsupported parameter"]) {
-        "invalid"
+        "provider_invalid"
     } else if contains(&[
         "connection",
         "fetch failed",
@@ -593,19 +670,40 @@ fn provider_error(error: &Value) -> &'static str {
     }
 }
 
-fn answer(message: &Value, config: &Config) -> Result<String> {
+fn answer(message: &Value, config: &Config) -> Result<Value> {
     if message["role"] != "assistant"
         || message["provider"] != config.provider
         || message["model"] != config.model
     {
-        return Err("stale");
+        return Err("pi_mismatch");
     }
-    if message["stopReason"] == "error" {
-        return Err(provider_error(&message["errorMessage"]));
+    let mut result = match message["stopReason"].as_str() {
+        Some("error") => return Err(provider_error(&message["errorMessage"])),
+        Some("length") => json!({"text":null, "truncated":true}),
+        // Usage can still be present when the final text fails validation.
+        Some("stop") => json!({"text":answer_text(message).ok()}),
+        _ => return Err("protocol"),
+    };
+    // Pi can fill every counter with zero when a stream omits usage.
+    // Cache counters are separate and never stand in for input or output.
+    let usage = &message["usage"];
+    if !["input", "output", "cacheRead", "cacheWrite", "totalTokens"]
+        .iter()
+        .all(|field| usage[*field] == 0)
+    {
+        for (key, field) in [("inputTokens", "input"), ("outputTokens", "output")] {
+            if let Some(n) = usage[field]
+                .as_u64()
+                .filter(|n| *n <= 9_007_199_254_740_991)
+            {
+                result[key] = n.into();
+            }
+        }
     }
-    if message["stopReason"] != "stop" {
-        return Err("protocol");
-    }
+    Ok(result)
+}
+
+fn answer_text(message: &Value) -> Result<String> {
     let mut text = String::new();
     for part in message["content"].as_array().ok_or("protocol")? {
         match part["type"].as_str() {
@@ -620,33 +718,50 @@ fn answer(message: &Value, config: &Config) -> Result<String> {
     Ok(text)
 }
 
+// A generic Pi failure during startup or get_state precedes the prompt.
+// Preserve specific errors such as cancellation and version mismatch.
+fn startup_error(reason: &'static str) -> &'static str {
+    match reason {
+        "pi" => "pi_start",
+        other => other,
+    }
+}
+
 pub(super) fn complete(
     exe: &Path,
     config: &Config,
     system: &str,
     input: &str,
+    effort: Option<&str>,
     active: impl Fn() -> bool,
-) -> Result<String> {
-    if !identifier(&config.provider)
-        || !identifier(&config.model)
-        || config.source != "pi"
-        || config.auth != "pi"
-        || system.len() > 1200
-        || input.len() > 24576
-    {
+) -> Result<Value> {
+    if system.len() > 1200 || input.len() > 24576 {
         return Err("stale");
+    }
+    if effort.is_some_and(|level| !valid_level(level)) {
+        return Err("effort_changed");
     }
     let budget = Budget {
         active: &active,
         until: Instant::now() + Duration::from_secs(60),
     };
-    let rpc = Rpc::start(exe, Some(config), &budget)?;
-    let response = rpc.call(&budget, "get_state", None)?;
-    verify(&response["data"], config)?;
+    let rpc = Rpc::verified(exe, config, &budget)?;
+    if let Some(level) = effort {
+        // Recheck the live model's choices in this child. Pi may clamp a
+        // requested level even when the setter reports success.
+        if !rpc.levels(&budget)?.iter().any(|s| s == level) {
+            return Err("effort_changed");
+        }
+        rpc.call(&budget, "set_thinking_level", Some(("level", level)))?;
+        let response = rpc
+            .call(&budget, "get_state", None)
+            .map_err(startup_error)?;
+        verify(&response["data"], config, Some(level))?;
+    }
     rpc.call(
         &budget,
         "prompt",
-        Some(format!("Task\n{system}\nInput\n{input}")),
+        Some(("message", &format!("Task\n{system}\nInput\n{input}"))),
     )?;
     loop {
         let event = rpc.read(&budget)?;

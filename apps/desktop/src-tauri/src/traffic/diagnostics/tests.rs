@@ -1,6 +1,9 @@
 use super::{Bucket, Kind, Tracker};
 use crate::{
-    traffic::{source::Frame, Meter, Observations, Query, Route, Store},
+    traffic::{
+        source::{Frame, Identity},
+        Meter, Observations, Query, Route, Store,
+    },
     windows_snapshot::Sample,
 };
 
@@ -30,7 +33,7 @@ fn tick(m: &mut Meter, seconds: u64, count: usize, work: u64) -> Bucket {
         },
     );
     let frame = Frame {
-        server: 1,
+        identity: Identity::new(1),
         up: 0,
         down: 0,
         flows: vec![],

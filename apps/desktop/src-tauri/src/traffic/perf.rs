@@ -2,7 +2,7 @@
 //! are synthetic. Never resolve a user application, proxy or pipe.
 use super::*;
 use crate::windows_snapshot::Sample;
-use source::{Flow, Frame};
+use source::{Flow, Frame, Identity};
 
 const PORT: u16 = 10808;
 const INTERVAL: u16 = 5;
@@ -42,7 +42,7 @@ fn sample(meter: &mut Meter, key: &str, start: u64) -> (Bucket, Option<&'static 
         })
         .collect();
     let frame = Frame {
-        server: 1,
+        identity: Identity::new(1),
         up: bytes * u64::from(FLOWS),
         down: bytes * u64::from(FLOWS) * 2,
         flows,
@@ -68,7 +68,7 @@ pub fn perf_traffic(app: &AppHandle) -> impl FnOnce() -> u64 {
     let directory = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").unwrap();
     let path = std::path::PathBuf::from(directory).join("perf.sqlite3");
     std::fs::File::create_new(&path).expect("expected an isolated test directory");
-    *service.history().unwrap() = Store::new(Some(path));
+    *service.history().unwrap() = Store::new(Some(path.clone()));
     let key = "a".repeat(64);
     let config = Config {
         port: PORT,
@@ -89,7 +89,29 @@ pub fn perf_traffic(app: &AppHandle) -> impl FnOnce() -> u64 {
     move || {
         let view = service.view().unwrap();
         assert!(view.running && view.error.is_none() && !view.routes.is_empty());
-        service.stop(initial.id).unwrap();
-        view.revision - initial.revision
+        let stopping = service.stop(initial.id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while service.view().unwrap().stopping {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(service.view().unwrap().error.is_none());
+        let history = Store::new(Some(path))
+            .read(
+                now(),
+                Query {
+                    hours: 168,
+                    port: None,
+                    node: None,
+                    app: None,
+                },
+            )
+            .unwrap();
+        let committed = u64::from(history.count);
+        let ticks = stopping.revision - initial.revision - 1;
+        // Stop may arrive while the last accepted sample is being flushed.
+        assert!(committed == ticks || committed == ticks + 1);
+        assert!(!history.truncated && history.valid + 1 == history.count);
+        committed
     }
 }

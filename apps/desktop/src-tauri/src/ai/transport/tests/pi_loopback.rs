@@ -25,10 +25,14 @@ fn isolated_pi_cli_roundtrip() {
         "http://127.0.0.1:{}/v1",
         listener.local_addr().unwrap().port()
     );
-    let settings = json!({"defaultProvider":"fixture","defaultModel":"primary"}).to_string();
+    let settings = json!({
+        "defaultProvider":"fixture","defaultModel":"primary","defaultThinkingLevel":"low"
+    })
+    .to_string();
     let models = json!({"providers":{"fixture":{"baseUrl":base,"api":"openai-completions","apiKey":"fixture-only","models":[
         {"id":"primary","name":"Default","reasoning":false,"input":["text"],"contextWindow":8192,"maxTokens":1024,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}},
-        {"id":"sample","name":"Test","reasoning":false,"input":["text"],"contextWindow":8192,"maxTokens":1024,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}
+        {"id":"sample","name":"Test","reasoning":false,"input":["text"],"contextWindow":8192,"maxTokens":1024,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}},
+        {"id":"think","name":"Thinking","reasoning":true,"input":["text"],"contextWindow":8192,"maxTokens":1024,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}
     ]}}});
     fs::write(dir.join("models.json"), models.to_string()).unwrap();
     fs::write(dir.join("settings.json"), &settings).unwrap();
@@ -47,16 +51,54 @@ fn isolated_pi_cli_roundtrip() {
     let mut changed = item.config.clone();
     changed.base_url.push_str("/other");
     assert_eq!(
-        cli::complete(&exe, &changed, "Reply with OK.", "ping", || true),
+        cli::complete(&exe, &changed, "Reply with OK.", "ping", None, || true),
         Err("stale")
     );
+    assert_eq!(cli::thinking_levels(&exe, &changed, || true), Err("stale"));
+    let thinking = &choices
+        .iter()
+        .find(|c| c.config.provider == "fixture" && c.config.model == "think")
+        .unwrap()
+        .config;
+    let levels = cli::thinking_levels(&exe, thinking, || true);
+    if cli::version(&exe, &|| true).unwrap() == "1.12.0" {
+        let levels = levels.unwrap();
+        assert!(levels.iter().any(|s| s == "high"));
+        assert!(cli::thinking_levels(&exe, &item.config, || true)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            cli::complete(&exe, thinking, "Only OK.", "ping", Some("missing"), || true),
+            Err("effort_changed")
+        );
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        // The next fresh process must still use the fixture's default.
+        for (effort, expected) in [(Some("high"), "high"), (None, "low")] {
+            thread::scope(|scope| {
+                let client = scope
+                    .spawn(|| cli::complete(&exe, thinking, "Only OK.", "ping", effort, || true));
+                let (mut stream, body) = receive(&listener, &client);
+                assert_eq!(body["model"], "think");
+                assert_eq!(body["reasoning_effort"], expected);
+                reply(&mut stream, "think", "OK");
+                drop(stream);
+                assert_eq!(client.join().unwrap().unwrap()["text"], "OK");
+            });
+        }
+    } else {
+        assert_eq!(levels, Err("effort_unavailable"));
+        assert_eq!(
+            cli::complete(&exe, thinking, "Only OK.", "ping", Some("high"), || true),
+            Err("effort_unavailable")
+        );
+    }
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
     for scenario in ["ok", "denied", "cancel"] {
         let active = AtomicBool::new(true);
         thread::scope(|scope| {
             let client = scope.spawn(|| {
-                cli::complete(&exe, &item.config, "Reply with OK.", "ping", || {
+                cli::complete(&exe, &item.config, "Reply with OK.", "ping", None, || {
                     active.load(Ordering::Acquire)
                 })
             });
@@ -76,7 +118,10 @@ fn isolated_pi_cli_roundtrip() {
             }
             let result = client.join().unwrap();
             match scenario {
-                "ok" => assert_eq!(result.as_deref(), Ok("OK")),
+                "ok" => assert_eq!(
+                    result.unwrap(),
+                    json!({"text":"OK","inputTokens":17,"outputTokens":3})
+                ),
                 "denied" => assert_eq!(result, Err("pi_auth")),
                 _ => {
                     assert_eq!(result, Err("cancelled"));
@@ -168,9 +213,10 @@ fn reply(stream: &mut TcpStream, model: &str, text: &str) {
         })
     };
     let response = format!(
-        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
         chunk(json!({"role":"assistant","content":text}), Value::Null),
-        chunk(json!({}), json!("stop"))
+        chunk(json!({}), json!("stop")),
+        json!({"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":model,"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":3,"total_tokens":20}})
     );
     write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
 }

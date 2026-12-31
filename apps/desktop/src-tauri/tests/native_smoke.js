@@ -1,5 +1,5 @@
 // One synchronous step per poll. Only our own windowless verifier may run.
-(port, checkRunningCodex, trayStage) => {
+(port, checkRunningCodex, trayStage, expectedVersion) => {
   const root = document.querySelector('#app')
   if (!root) return false
   if (trayStage) {
@@ -265,9 +265,16 @@
   if (demo && !root.dataset.walkedGuide) {
     const stage = root.dataset.guideStep
     if (document.documentElement.scrollWidth > window.innerWidth + 1) return false
-    if (!stage && document.querySelector('#home-page[aria-pressed="true"]') && document.querySelector('.dashboard')) {
+    if (!stage && document.querySelector('#home-page[aria-pressed="true"]') &&
+        document.querySelector('.dashboard') && document.querySelector('#settings-page:enabled')) {
+      // A stale dist can still navigate correctly inside a newer native binary.
+      if (document.querySelector('.build-label')?.textContent !== 'Windows · ' + expectedVersion) {
+        return 'version-mismatch'
+      }
       document.querySelector('#settings-page').click()
       root.dataset.guideStep = 'settings'
+      // Report the first usable home screen before the guide's polling steps.
+      return 1
     } else if (stage === 'settings' && document.querySelector('#reopen-guide')) {
       document.querySelector('#reopen-guide').click()
       root.dataset.guideStep = 'setup'
@@ -291,7 +298,7 @@
         document.querySelector('footer code')?.textContent !== '不添加代理参数') return false
     root.dataset.initial = 'checked'
     if (demo) demo.click()
-    return 1
+    return demo ? false : 1
   }
   // Windows prepares a plan for the built-in verifier. Other desktop
   // platforms use the independent Chromium preview.

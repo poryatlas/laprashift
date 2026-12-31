@@ -211,10 +211,34 @@ impl Bucket {
     }
 }
 
+struct Counters {
+    process: u64,
+    listener: Option<u64>,
+    bytes: Bytes,
+}
+
+impl Counters {
+    fn delta(&mut self, before: &Self) -> Option<Bytes> {
+        if self.process != before.process {
+            return None;
+        }
+        let delta = self.bytes.diff(before.bytes)?;
+        // A missed optional lookup does not imply a restart. Remember the
+        // last observed listener only here, so a later change still breaks
+        // the baseline without ever authorizing a history read.
+        match (before.listener, self.listener) {
+            (Some(old), Some(new)) if old != new => return None,
+            (old, None) => self.listener = old,
+            _ => {}
+        }
+        Some(delta)
+    }
+}
+
 struct Reading {
     at: u64,
     resources: Observations,
-    counters: Option<(u64, Bytes)>,
+    counters: Option<Counters>,
     flows: HashMap<String, Flow>,
 }
 
@@ -274,21 +298,22 @@ impl Meter {
         let old = previous.filter(|p| at > p.at && at - p.at < 2 * interval);
         out.uncertain = std::mem::take(&mut next.resources.ambiguous);
         if let Some(frame) = frame {
-            let total = Bytes {
-                up: frame.up,
-                down: frame.down,
+            let mut counters = Counters {
+                process: frame.identity.process,
+                listener: frame.identity.listener,
+                bytes: Bytes {
+                    up: frame.up,
+                    down: frame.down,
+                },
             };
-            next.counters = Some((frame.server, total));
             if let Some(p) = old {
-                if let Some((_, before)) = p.counters.filter(|(server, _)| *server == frame.server)
-                {
-                    if let Some(delta) = total.diff(before) {
-                        out.core = delta;
-                        out.elapsed = at - p.at;
-                        out.valid = 1;
-                    }
+                if let Some(delta) = p.counters.as_ref().and_then(|prev| counters.delta(prev)) {
+                    out.core = delta;
+                    out.elapsed = at - p.at;
+                    out.valid = 1;
                 }
             }
+            next.counters = Some(counters);
             // Ambiguous ids or multiple flow records for one client socket
             // cannot justify assigning bytes or a node to an application.
             let mut sockets = HashSet::new();

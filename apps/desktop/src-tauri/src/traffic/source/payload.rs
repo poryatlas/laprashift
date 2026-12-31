@@ -1,4 +1,4 @@
-use super::{Clients, Flow, Frame, Result, PAYLOAD};
+use super::{Clients, Flow, Frame, Identity, Result, PAYLOAD};
 use regex::Regex;
 use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::Deserialize;
@@ -211,7 +211,12 @@ impl<'de> Visitor<'de> for Connections<'_> {
     }
 }
 
-pub(super) fn decode(bytes: &[u8], port: u16, server: u64, clients: &Clients) -> Result<Frame> {
+pub(super) fn decode(
+    bytes: &[u8],
+    port: u16,
+    identity: Identity,
+    clients: &Clients,
+) -> Result<Frame> {
     let totals: Totals = serde_json::from_slice(bytes).map_err(|_| PAYLOAD)?;
     let up = totals.upload_total.value().ok_or(PAYLOAD)?;
     let down = totals.download_total.value().ok_or(PAYLOAD)?;
@@ -219,7 +224,7 @@ pub(super) fn decode(bytes: &[u8], port: u16, server: u64, clients: &Clients) ->
         .deserialize_any(Connections { port, clients })
         .map_err(|_| PAYLOAD)?;
     Ok(Frame {
-        server,
+        identity,
         up,
         down,
         flows,
@@ -244,7 +249,12 @@ mod tests {
 
     fn parse(rows: Value, clients: &Clients) -> Result<Frame> {
         let raw = json!({"uploadTotal": 4294967300u64, "downloadTotal": "7094967301", "connections": rows});
-        decode(&serde_json::to_vec(&raw).unwrap(), 10808, 17, clients)
+        decode(
+            &serde_json::to_vec(&raw).unwrap(),
+            10808,
+            Identity::new(17),
+            clients,
+        )
     }
 
     #[test]
@@ -274,7 +284,7 @@ mod tests {
         hidden["chains"] = json!(["a.invalid", "Group"]);
         let frame = parse(json!([row(), v6, hidden, null]), &Clients::new()).unwrap();
         assert_eq!(
-            (frame.server, frame.up, frame.down),
+            (frame.identity.process, frame.up, frame.down),
             (17, 4294967300, 7094967301)
         );
         assert_eq!(frame.flows.len(), 3);
@@ -347,7 +357,7 @@ mod tests {
             r#"{"uploadTotal":0,"downloadTotal":1,"connections":[],"connections":null}"#,
         ] {
             assert!(matches!(
-                decode(body.as_bytes(), 10808, 17, &clients),
+                decode(body.as_bytes(), 10808, Identity::new(17), &clients),
                 Err(PAYLOAD)
             ));
         }

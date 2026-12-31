@@ -171,7 +171,7 @@ it.each(['list', 'connect', 'test', 'save-connection', 'apply'])('blocks reuse o
   const status = { ...empty, current: custom, previous: other, savedBases: [custom.baseUrl, other.baseUrl] }
   const app = await panel(status)
   expect(app.get('#ai-current').text()).toContain('已关联密钥')
-  expect(app.get('summary').text()).toContain('已关联 2 个地址')
+  expect(app.get('#ai-credentials summary').text()).toContain('已关联 2 个地址')
   expect(listModels).not.toHaveBeenCalled()
   expect(testModel).not.toHaveBeenCalled()
   await app.get('#ai-list').trigger('click')
@@ -188,7 +188,7 @@ it.each(['list', 'connect', 'test', 'save-connection', 'apply'])('blocks reuse o
   expect(app.get('[role="alert"]').text()).toContain('重新填写')
   expect(app.get('#ai-current').text()).toContain('未找到密钥')
   expect(app.get('#ai-previous').text()).toContain('已关联密钥')
-  expect(app.get('details').attributes('open')).toBeDefined()
+  expect(app.get('#ai-credentials').attributes('open')).toBeDefined()
   expect(app.get('.forget').text()).toContain('移除关联')
   expect(app.get('#ai-key').attributes('placeholder')).not.toContain('留空')
   expect(app.find('#ai-review, .report, .models').exists()).toBe(false)

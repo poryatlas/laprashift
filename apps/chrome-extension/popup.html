@@ -24,11 +24,15 @@
         </div>
         <input id="alias" required autocomplete="off" spellcheck="false" placeholder="例如工作、个人" disabled>
         <p>连接后，桌面端可管理此资料的普通窗口和代理。扩展不访问无痕窗口。</p>
-        <label class="choice">
-          <input id="tabs" type="checkbox" aria-describedby="scope" disabled>
-          管理标签页与分组
-        </label>
-        <p id="scope">勾选后，本机桌面端可查看标题、主机名、标签状态、保护规则和整理摘要。规则和历史保存在本资料。恢复用的地址只在扩展内存中短暂保留，断开即失效。</p>
+        <div class="row choice">
+          <label>
+            <input id="tabs" type="checkbox" aria-describedby="access scope next" disabled>
+            管理标签页与分组
+          </label>
+          <small id="access" role="status">正在核实</small>
+        </div>
+        <p id="scope">授权后桌面端可查看标题、主机名、标签状态、保护规则和整理摘要。规则和历史保存在本资料。恢复地址仅暂存扩展内存，断开即失效。</p>
+        <p id="next"></p>
         <button id="connect" type="submit" disabled>连接桌面端</button>
       </form>
       <p id="notice" role="status"></p>

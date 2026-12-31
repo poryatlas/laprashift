@@ -31,8 +31,7 @@ function validPort(value) {
   return Number.isInteger(value) && value >= 1 && value <= 65535;
 }
 
-export async function readProxy(api) {
-  const { levelOfControl, value } = await api.proxy.settings.get({ incognito: false });
+function describeProxy({ levelOfControl, value }) {
   const control = {
     controllable_by_this_extension: "available",
     controlled_by_this_extension: "ours",
@@ -49,24 +48,53 @@ export async function readProxy(api) {
   return { mode, port: null, control };
 }
 
-export async function changeProxy(api, current, mode, port) {
+export async function readProxy(api) {
+  return describeProxy(await api.proxy.settings.get({ incognito: false }));
+}
+
+// The public "external" mode hides information such as PAC URLs. Compare the
+// actual settings locally, after the slower window and rule reads have finished.
+export async function recheckProxy(api, { profile, proxyValue }) {
+  const setting = await api.proxy.settings.get({ incognito: false });
+  const { control } = describeProxy(setting);
+  check(["available", "ours"].includes(control), "blocked");
+  check(control === profile.proxy.control && JSON.stringify(setting.value) === JSON.stringify(proxyValue), "stale");
+}
+
+// Another extension can mask our saved value. Clearing regular_only removes
+// just our layer, even while that other extension is in control.
+export async function releaseProxy(api, current, readBack = () => readProxy(api)) {
+  if (current.control === "available") return;
+  check(["ours", "other"].includes(current.control), "blocked");
+  await api.proxy.settings.clear({ scope });
+  const after = await readBack().catch(() => null);
+  check(after && after.control !== "ours", "verify");
+}
+
+async function changeProxy(api, snapshot, mode, port) {
+  const current = snapshot.profile.proxy;
   check(["local", "direct", "release"].includes(mode));
   check(mode === "local" ? validPort(port) : port == null);
   check(["available", "ours"].includes(current.control), "blocked");
-  if (mode === "release") {
-    if (current.control === "available") return;
-    await api.proxy.settings.clear({ scope });
-  } else {
-    const value = mode === "local" ? {
-      mode: "fixed_servers",
-      rules: { singleProxy: { scheme: "http", host: "127.0.0.1", port } },
-    } : { mode: "direct" };
-    await api.proxy.settings.set({ value, scope });
-  }
+  if (mode === "release") return releaseProxy(api, current);
+  const value = mode === "local" ? {
+    mode: "fixed_servers",
+    rules: { singleProxy: { scheme: "http", host: "127.0.0.1", port } },
+  } : { mode: "direct" };
+  await api.proxy.settings.set({ value, scope });
   const after = await readProxy(api).catch(() => null);
-  check(after && (mode === "release"
-    ? after.control !== "ours"
-    : after.control === "ours" && after.mode === mode && after.port === (port ?? null)), "verify");
+  // A higher-priority extension can mask our write before readback. The
+  // serialized writer still owns our extension's layer. Restore only its
+  // previous value, never copy a value from a different controller.
+  if (after?.control === "other") {
+    if (current.control === "ours") {
+      await api.proxy.settings.set({ value: snapshot.proxyValue, scope });
+    } else {
+      await releaseProxy(api, after);
+    }
+    check(false, "verify");
+  }
+  check(after?.control === "ours" && after.mode === mode && after.port === (port ?? null), "verify");
 }
 
 function webHost(address) {
@@ -116,9 +144,9 @@ function describeTab(tab, count, now) {
 // recovery stay in extension memory for at most this connection.
 export async function capture(api, connection) {
   const { id, alias, tabsEnabled, navigation } = connection;
-  const [all, proxy, granted] = await Promise.all([
+  const [all, setting, granted] = await Promise.all([
     api.windows.getAll({ populate: true, windowTypes: ["normal"] }),
-    readProxy(api),
+    api.proxy.settings.get({ incognito: false }),
     !tabsEnabled || api.permissions.contains(tabPermissions),
   ]);
   check(granted, "permission");
@@ -163,8 +191,8 @@ export async function capture(api, connection) {
   });
   if (tabsEnabled) await connection.protection.annotate(windows, privateState);
   for (const id of connection.generations.keys()) if (!ids.has(id)) connection.generations.delete(id);
-  const profile = { id, alias, revision: 0, tabsEnabled, proxy, windows };
-  const snapshot = { profile, privateState, navigation };
+  const profile = { id, alias, revision: 0, tabsEnabled, proxy: describeProxy(setting), windows };
+  const snapshot = { profile, privateState, navigation, proxyValue: setting.value };
   stamp(connection, snapshot);
   connection.count = ids.size;
   connection.tabIds = ids;
@@ -173,12 +201,12 @@ export async function capture(api, connection) {
 
 // Refresh metadata on an already verified snapshot without taking a second
 // (possibly different) reading of the browser between verification and reply.
-export function stamp(connection, { profile, privateState, navigation }) {
+export function stamp(connection, { profile, privateState, navigation, proxyValue }) {
   const { proxy, windows, tabsEnabled } = profile;
   const organizer = tabsEnabled
     ? { rules: connection.protection.list(), history: connection.recovery.list() }
     : null;
-  const key = JSON.stringify([proxy, windows, [...privateState], navigation, organizer]);
+  const key = JSON.stringify([proxy, proxyValue, windows, [...privateState], navigation, organizer]);
   if (key !== connection.key) {
     connection.key = key;
     connection.revision = (connection.revision % 0xffffffff) + 1;
@@ -247,7 +275,7 @@ export async function execute(api, connection, snapshot, command, guard, progres
   const { kind, windowId, tabIds, targetWindowId, name, mode, port, keepTabId, idleMinutes } = command;
   if (kind === "refresh") return;
   check(profile.revision === command.revision, "stale");
-  if (kind === "setProxy") return changeProxy(api, profile.proxy, mode, port);
+  if (kind === "setProxy") return changeProxy(api, snapshot, mode, port);
   if (kind === "newWindow") {
     check(profile.windows.length < maxWindows && connection.count < maxTabs, "unavailable");
     await api.windows.create({ type: "normal", incognito: false, url: "about:blank" });

@@ -112,6 +112,15 @@ impl Reading {
     fn missing(&self) -> bool {
         matches!(self.error, Some("missing" | "probe_unavailable"))
     }
+
+    fn at_completion(self, completed: u64) -> Self {
+        // A probe may span suspend or a wall-clock adjustment. Beyond the
+        // shortest supported cadence, the result cannot describe this slot.
+        if completed < self.at || completed - self.at >= 30_000 {
+            return Self::empty(completed, Some("missing"));
+        }
+        self
+    }
 }
 
 fn tcp_error(kind: std::io::ErrorKind) -> &'static str {
@@ -227,10 +236,12 @@ impl Session {
         self.readings.push_back(reading);
     }
 
-    fn complete(&mut self, reading: Reading, journal: Option<&Journal>) {
+    // Return a real point only if it still needs a durable write. While that
+    // write is pending, probing prevents a clear or a replacement session.
+    fn accept(&mut self, reading: Reading) -> Option<Probe> {
         if !self.running {
             self.finish(reading);
-            return;
+            return None;
         }
         let prior = self.readings.back().map(|r| r.at);
         let old_alert = self.alert;
@@ -241,9 +252,7 @@ impl Session {
         self.finish(reading);
         // Only completed probes belong to history. The current chart can
         // additionally contain synthetic placeholders after a sleep interval.
-        let Some(r) = self.readings.back() else {
-            return;
-        };
+        let r = self.readings.back()?;
         let point = Probe {
             at: r.at,
             port: self.config.port,
@@ -261,11 +270,22 @@ impl Session {
             recovery: old_alert && !self.alert,
         };
         if self.config.archive {
-            if journal.is_some_and(|db| db.record(&point).is_ok()) {
-                return;
-            }
-            self.archive_error = true;
+            self.probing = true;
+            return Some(point);
         }
+        self.remember(point);
+        None
+    }
+
+    fn archived(&mut self, point: Probe, saved: bool) {
+        self.probing = false;
+        if !saved {
+            self.archive_error = true;
+            self.remember(point);
+        }
+    }
+
+    fn remember(&mut self, point: Probe) {
         if self.recent.len() == MAX_READINGS {
             if let Some(old) = self.recent.pop_front() {
                 self.dropped_through = Some(old.at.max(self.dropped_through.unwrap_or_default()));
@@ -282,12 +302,14 @@ impl Session {
         }
         let at = reading.at;
         let period = u64::from(self.config.interval) * 1000;
+        let mut gap_reported = false;
         if let Some(last) = self.readings.back().map(|r| r.at) {
             // A sleeping machine must not issue catch-up probes. Cap work even
             // when the clock jumps by months. A rollback breaks the streak.
             if at <= last || (period > 0 && at - last >= period * 2) {
                 self.failures = 0;
                 self.event(at, "gap", Some("missing"));
+                gap_reported = true;
                 if at > last && period > 0 {
                     let count = ((at - last) / period - 1).min(MAX_READINGS as u64 - 1);
                     for i in (1..=count).rev() {
@@ -297,7 +319,7 @@ impl Session {
             }
         }
         if reading.missing() {
-            if !self.readings.back().is_some_and(Reading::missing) {
+            if !gap_reported && !self.readings.back().is_some_and(Reading::missing) {
                 self.event(at, "gap", reading.error);
             }
             self.failures = 0;
@@ -349,6 +371,7 @@ struct Inner {
     view: View,
     last_id: u32,
     exiting: bool,
+    writing: bool,
 }
 
 impl Inner {
@@ -441,8 +464,48 @@ impl Service {
         self.0.inner.lock().map_err(|_| "check_failed")
     }
 
+    pub(crate) fn writing(&self) -> bool {
+        self.lock().is_ok_and(|s| s.writing)
+    }
+
     fn view(&self) -> Result<View> {
         Ok(self.lock()?.view.clone())
+    }
+
+    fn complete(
+        &self,
+        id: u32,
+        reading: Reading,
+        record: impl FnOnce(&Probe) -> bool,
+    ) -> Result<bool> {
+        let mut inner = self.lock()?;
+        let session = inner
+            .view
+            .current
+            .as_mut()
+            .filter(|s| s.id == id)
+            .ok_or("quality_changed")?;
+        let point = session.accept(reading.at_completion(now()));
+        inner.view.revision += 1;
+        if let Some(point) = point {
+            // A slow export, archive read or SQLite sync must not block tray
+            // status, Stop or Exit. Once accepted, this sample may finish.
+            inner.writing = true;
+            drop(inner);
+            let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(&point)))
+                .unwrap_or(false);
+            inner = self.lock()?;
+            inner.writing = false;
+            let session = inner
+                .view
+                .current
+                .as_mut()
+                .filter(|s| s.id == id)
+                .ok_or("quality_changed")?;
+            session.archived(point, saved);
+            inner.view.revision += 1;
+        }
+        Ok(inner.match_active(id))
     }
 
     fn start(
@@ -487,16 +550,16 @@ impl Service {
             } else {
                 Reading::empty(now(), None)
             };
-            let Ok(mut inner) = self.lock() else { return };
-            let Some(session) = inner.view.current.as_mut().filter(|s| s.id == id) else {
+            let Ok(running) = self.complete(id, result, |point| {
+                self.0
+                    .journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.record(point).is_ok())
+            }) else {
                 return;
             };
-            session.complete(result, self.0.journal.as_ref());
-            let done = !session.running;
-            inner.view.revision += 1;
-            drop(inner);
             publish();
-            if done {
+            if !running {
                 return;
             }
             let period = Duration::from_secs(u64::from(config.interval));
@@ -641,11 +704,15 @@ pub(crate) fn quality_stop(app: AppHandle, id: u32) -> Result<View> {
 }
 
 #[tauri::command]
-pub(crate) fn quality_clear(app: AppHandle, id: u32) -> Result<View> {
-    let view = app.state::<Service>().clear(id)?;
-    app.state::<Journal>().invalidate();
-    publish(&app);
-    Ok(view)
+pub(crate) async fn quality_clear(app: AppHandle, id: u32) -> Result<View> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let view = app.state::<Service>().clear(id)?;
+        app.state::<Journal>().invalidate();
+        publish(&app);
+        Ok(view)
+    })
+    .await
+    .map_err(|_| "check_failed")?
 }
 
 #[cfg(feature = "native-smoke")]
@@ -658,10 +725,11 @@ pub fn perf_quality(app: &AppHandle) -> impl FnOnce() -> usize {
     let accepted = total.clone();
     let failed = Arc::new(AtomicBool::new(false));
     let seen_error = failed.clone();
+    let verify = app.state::<Journal>().perf_archive();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let config = Config {
-        archive: false,
+        archive: true,
         target: Target::Local,
         port: listener.local_addr().unwrap().port(),
         interval: 30,
@@ -699,13 +767,25 @@ pub fn perf_quality(app: &AppHandle) -> impl FnOnce() -> usize {
         .unwrap();
     move || {
         let id = initial.current.unwrap().id;
-        let session = service.stop(id).unwrap().current.unwrap();
+        let mut session = service.stop(id).unwrap().current.unwrap();
+        let stopping_probe = session.probing;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.probing {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+            session = service.view().unwrap().current.unwrap();
+        }
+        assert!(!session.archive_error && session.recent.is_empty());
         assert!(!session.readings.is_empty());
         assert!(
             !failed.load(Ordering::Relaxed),
             "loopback probe failure or sampling gap"
         );
         assert!(session.readings.iter().all(|r| r.error.is_none()));
-        total.load(Ordering::Relaxed)
+        let persisted = verify();
+        let completed = total.load(Ordering::Relaxed);
+        // Stop may cancel one in-flight connection just after accept.
+        assert!(persisted == completed || (stopping_probe && persisted + 1 == completed));
+        persisted
     }
 }

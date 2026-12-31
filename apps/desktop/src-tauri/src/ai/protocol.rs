@@ -4,13 +4,19 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Exchange {
     pub(super) config: Config,
     pub(super) ticket: String,
     pub(super) task: String,
     pub(super) key: String,
     pub(super) revision: Option<u64>,
+    pub(super) library_revision: Option<u64>,
+    pub(super) effort: Option<String>,
+    pub(super) effort_revision: Option<u64>,
+    // Computed by Rust from the stored rule or the most recent catalog.
+    #[serde(skip)]
+    pub(super) approved_effort: bool,
     pub(super) input: Option<Value>,
 }
 
@@ -38,6 +44,14 @@ impl Exchange {
     }
     // The caller has no way to add tools, URLs, headers or arbitrary messages.
     pub(super) fn payload(&self) -> Result<Option<Value>> {
+        if let Some(effort) = self.effort.as_deref() {
+            if self.task == "models"
+                || !super::effort::valid_level(effort)
+                || (!self.approved_effort && !super::effort::builtin(&self.config, effort))
+            {
+                return Err("invalid");
+            }
+        }
         if self.task == "models"
             && self.input.is_none()
             && self.revision.is_none()
@@ -85,6 +99,13 @@ impl Exchange {
             body["input"] = messages;
             body["store"] = false.into();
             body["max_output_tokens"] = limit.into();
+        }
+        if let Some(effort) = &self.effort {
+            if chat {
+                body["reasoning_effort"] = json!(effort);
+            } else {
+                body["reasoning"] = json!({ "effort": effort });
+            }
         }
         Ok(Some(body))
     }
@@ -140,6 +161,38 @@ fn metrics(data: &Value) -> bool {
             obj.get(*key)
                 .is_some_and(|n| n.is_null() || n.as_f64().is_some_and(|v| v >= 0.0))
         })
+}
+
+// An incomplete output may still be billable. Keep its counts while
+// refusing to return any unvalidated text to the webview.
+pub(super) fn reported_completion(api: &str, reply: &Value) -> Value {
+    let mut result = completion(api, extract(api, reply).unwrap_or(Value::Null), reply);
+    if (api == "chat" && reply["choices"][0]["finish_reason"] == "length")
+        || (api == "responses"
+            && reply["status"] == "incomplete"
+            && reply["incomplete_details"]["reason"] == "max_output_tokens")
+    {
+        result["truncated"] = Value::Bool(true);
+    }
+    result
+}
+
+pub(super) fn completion(api: &str, text: Value, reply: &Value) -> Value {
+    let fields = if api == "chat" {
+        ["prompt_tokens", "completion_tokens"]
+    } else {
+        ["input_tokens", "output_tokens"]
+    };
+    let mut result = json!({ "text": text });
+    for (key, field) in ["inputTokens", "outputTokens"].into_iter().zip(fields) {
+        if let Some(n) = reply["usage"][field]
+            .as_u64()
+            .filter(|n| *n <= 9_007_199_254_740_991)
+        {
+            result[key] = n.into();
+        }
+    }
+    result
 }
 
 pub(super) fn extract(api: &str, reply: &Value) -> Result<Value> {

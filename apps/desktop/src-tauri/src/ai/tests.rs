@@ -27,6 +27,33 @@ fn changing_pi_keeps_direct_models_and_invalidates_earlier_approvals() {
     assert!(p.current == Some(direct) && p.previous.is_none() && p.pi_exe.is_none());
 }
 
+// Only model metadata. Never set the user's Pi defaults or send a prompt.
+#[test]
+#[ignore = "manual opt-in, query the default Pi catalog and selected levels offline"]
+fn approved_pi_catalog_only() {
+    assert!(std::env::var("LAPRASHIFT_TEST_PI_CATALOG").is_ok_and(|s| s == "metadata-only"));
+    let info = cli::locate(None);
+    let exe = info.exe().unwrap();
+    assert_eq!(cli::version(exe, &|| true).unwrap(), "1.12.0");
+    let models = cli::list(exe, || true).unwrap();
+    assert!(!models.is_empty());
+    let mut queried = 0;
+    let mut with_levels = 0;
+    let mut max_levels = 0;
+    for item in models
+        .iter()
+        .filter(|item| item.preferred)
+        .chain(models.iter().filter(|item| !item.preferred))
+        .take(32)
+    {
+        let levels = cli::thinking_levels(exe, &item.config, || true).unwrap();
+        queried += 1;
+        with_levels += usize::from(!levels.is_empty());
+        max_levels = max_levels.max(levels.len());
+    }
+    println!("Catalog entries={}, inspected={queried}, adjustable={with_levels}, most levels={max_levels}", models.len());
+}
+
 #[test]
 #[ignore = "manual paid test, only on explicit opt-in with a trusted default Pi provider"]
 fn approved_pi_acceptance() {
@@ -118,7 +145,9 @@ pub(super) fn verify_synthetic_tasks(prefs: &Preferences, saved: Option<&Path>) 
         let begin = Instant::now();
         let answer = exchange(prefs, &r, &|| true);
         println!("{kind} ms={}", begin.elapsed().as_millis());
-        answer.unwrap()
+        let result = answer.unwrap();
+        assert!(result["text"].is_string());
+        result["text"].clone()
     };
     // Mirror the three candidate checks before sending the two synthetic
     // application samples. Abort on the first failure without trying another account.
@@ -281,7 +310,7 @@ fn synthetic_windows_credential_is_bound_to_its_exact_address() {
     assert!(read().credentials.is_empty());
 }
 
-fn custom() -> Config {
+pub(super) fn custom() -> Config {
     Config {
         source: "custom".into(),
         provider: "custom".into(),
@@ -298,6 +327,88 @@ pub(super) fn task(name: &str, data: Value) -> Exchange {
         json!({"task":name,"config":custom(),"key":"","input":data,"ticket":"synthetic"}),
     )
     .unwrap()
+}
+
+#[test]
+fn thinking_is_explicit_and_scoped_to_the_selected_protocol() {
+    let mut r = task("connection", json!("ping"));
+    r.config.model = "gpt-5".into();
+    r.config.base_url = "https://api.openai.com/v1".into();
+    for api in ["chat", "responses"] {
+        r.config.api = api.into();
+        r.effort = None;
+        let body = r.payload().unwrap().unwrap();
+        assert!(body.get("reasoning").is_none() && body.get("reasoning_effort").is_none());
+        for level in ["low", "medium", "high"] {
+            r.effort = Some(level.into());
+            let body = r.payload().unwrap().unwrap();
+            if api == "responses" {
+                assert_eq!(body["reasoning"]["effort"], level);
+                assert!(body.get("reasoning_effort").is_none());
+            } else {
+                assert_eq!(body["reasoning_effort"], level);
+                assert!(body.get("reasoning").is_none());
+            }
+        }
+    }
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        r.config.model = model.into();
+        assert_eq!(r.payload().unwrap().unwrap()["reasoning"]["effort"], "high");
+    }
+    r.effort = Some("unrecognized".into());
+    assert_eq!(r.payload(), Err("invalid"));
+    r.effort = Some("high".into());
+    r.config.model = "gpt-5-pro".into();
+    assert_eq!(r.payload(), Err("invalid"));
+    r.config.model = "gpt-5".into();
+    r.config.base_url = "https://example.test/v1".into();
+    assert_eq!(r.payload(), Err("invalid"));
+    r.config.base_url = "https://api.openai.com/v1".into();
+    r.config.source = "pi".into();
+    assert_eq!(r.payload(), Err("invalid"));
+    r.config.source = "custom".into();
+    r.task = "models".into();
+    r.input = None;
+    assert_eq!(r.payload(), Err("invalid"));
+}
+
+#[test]
+fn usage_exposes_only_reported_nonnegative_integral_counters() {
+    let incomplete = json!({"status":"incomplete","output":[{"content":"untrusted"}],"usage":{"input_tokens":12}});
+    assert_eq!(
+        protocol::reported_completion("responses", &incomplete),
+        json!({"text":null,"inputTokens":12})
+    );
+    let cutoff = json!({"choices":[{"finish_reason":"length","message":{"content":"partial"}}],"usage":{"completion_tokens":64}});
+    assert_eq!(
+        protocol::reported_completion("chat", &cutoff),
+        json!({"text":null,"outputTokens":64,"truncated":true})
+    );
+    assert_eq!(
+        protocol::reported_completion(
+            "responses",
+            &json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":12,"output_tokens":100}})
+        ),
+        json!({"text":null,"inputTokens":12,"outputTokens":100,"truncated":true})
+    );
+    let reply = json!({"usage":{"prompt_tokens": 12, "completion_tokens":0, "input_tokens":2, "output_tokens":-1,"notes":"ignored"}});
+    assert_eq!(
+        protocol::completion("chat", json!("OK"), &reply),
+        json!({"text":"OK","inputTokens":12,"outputTokens":0})
+    );
+    assert_eq!(
+        protocol::completion("responses", json!("OK"), &reply),
+        json!({"text":"OK","inputTokens":2})
+    );
+    for invalid in [
+        json!({}),
+        json!({"usage":{"input_tokens":0.5,"output_tokens": "55"}}),
+    ] {
+        assert_eq!(
+            protocol::completion("responses", json!("OK"), &invalid),
+            json!({"text":"OK"})
+        );
+    }
 }
 
 #[test]

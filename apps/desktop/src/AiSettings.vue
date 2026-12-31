@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import AiUsage from './AiUsage.vue'
+import AiEffortSettings from './AiEffortSettings.vue'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { Activity, CircleAlert, CircleCheck, FolderOpen, RefreshCw, Save, ShieldCheck, SlidersHorizontal, Undo2 } from '@lucide/vue'
+import { Activity, CircleAlert, CircleCheck, FolderOpen, RefreshCw, Save, ShieldCheck, SlidersHorizontal, Star, Undo2 } from '@lucide/vue'
 import {
-  aiChoices, aiDuration, aiError, aiRoute, cancelAi, forgetAi, listModels, piVersions, pickPi, readAi, readPiInfo,
-  saveAi, saveAiConnection, testModel, useAiElapsed,
-  type AiCheck, type AiChoice, type AiConfig, type AiSource, type AiStatus, type PiInfo,
+  aiChoices, aiDuration, aiError, aiRoute, cancelAi, clearDirectEfforts, effortLabel, effortOptions, effortSource, forgetAi, listModels,
+  piVersions, pickPi, readAi, readPiInfo, refreshPiEffort, sameAiConfig, saveAi, saveAiConnection, saveEffortRule,
+  saveFavorite, testModel, useAiElapsed,
+  type AiCheck, type AiChoice, type AiConfig, type AiEffort, type AiSource, type AiStatus, type PiInfo,
 } from './ai'
 import { parsePort } from './preferences'
 
@@ -82,15 +85,19 @@ const error = ref('')
 const notice = ref('')
 type Review = { kind: 'apply' | 'rules' | 'connection' } | { kind: 'forget', baseUrl: string }
 const review = ref<Review>()
-type Operation = 'read' | 'probe' | 'catalog' | 'list' | 'connect' | 'test' | 'write'
+type Operation = 'read' | 'probe' | 'catalog' | 'efforts' | 'list' | 'connect' | 'test' | 'write'
 const operation = ref<Operation>()
 const busy = computed(() => !!operation.value || !props.visible)
-const sending = computed(() => ['catalog', 'list', 'connect', 'test'].includes(operation.value ?? ''))
+const progress: Partial<Record<Operation, string>> = {
+  catalog: '正在读取 Pi 模型', efforts: '正在读取 Pi 档位', list: '正在拉取模型列表',
+  connect: '正在测试候选模型', test: '正在测试候选模型',
+}
+const activity = computed(() => operation.value && progress[operation.value])
+const sending = computed(() => !!activity.value)
 const elapsed = useAiElapsed(sending)
 
 function sameModel(a: AiConfig, b: AiConfig | null) {
-  return !!b && a.source === b.source && a.provider === b.provider && a.model === b.model &&
-    a.baseUrl === b.baseUrl && a.api === b.api && a.auth === b.auth && (a.proxyPort ?? null) === (b.proxyPort ?? null)
+  return !!b && sameAiConfig(a, b)
 }
 function label(config: AiConfig) {
   const name = sources.find(s => s.id === config.source)?.name
@@ -123,6 +130,16 @@ const canRequest = computed(() => {
 const validModel = computed(() => /^(?!-)(?!.*:\/\/)[a-zA-Z0-9_.:+/@~-]{1,200}$/.test(draft.value?.model ?? ''))
 const canSaveConnection = computed(() => source.value === 'custom' && canRequest.value && (!draft.value?.model || validModel.value))
 const ready = computed(() => canRequest.value && validModel.value)
+const favoriteLimit = 20
+const favorites = computed(() => state.value?.favorites ?? [])
+const favoriteIndex = computed(() => favorites.value.findIndex(item => sameModel(item, candidate.value)))
+const needsPiApproval = computed(() => state.value?.inactiveFavorites?.includes(favoriteIndex.value))
+const isFavorite = computed(() => favoriteIndex.value >= 0 && !needsPiApproval.value)
+const needsSavedKey = computed(() => draft.value?.auth === 'bearer' && (!!key.value || !canReuseKey.value))
+const canAddFavorite = computed(() => !state.value?.libraryUnavailable && !needsSavedKey.value &&
+  !isFavorite.value && (needsPiApproval.value || favorites.value.length < favoriteLimit) && (canSaveConnection.value || ready.value))
+const testEffort = ref<AiEffort>()
+const efforts = computed(() => candidate.value ? effortOptions(candidate.value, state.value) : [])
 const testSummary = computed(() => {
   if (!checks.value.length) return discovered.value ? '仅发现 · 连接与能力待验证' : '待验证'
   const total = checks.value.reduce((ms, c) => ms + c.ms, 0)
@@ -135,11 +152,19 @@ function invalidate() {
   review.value = undefined
   error.value = notice.value = ''
 }
-watch([draft, key, proxy, portText], invalidate, { deep: true, flush: 'sync' })
+watch(candidate, () => { testEffort.value = undefined }, { flush: 'sync' })
+watch(efforts, levels => {
+  if (testEffort.value && !levels.includes(testEffort.value)) testEffort.value = undefined
+})
+watch([draft, key, proxy, portText, testEffort], invalidate, { deep: true, flush: 'sync' })
 watch([() => draft.value?.baseUrl, () => draft.value?.auth, source], () => {
   key.value = ''
   remote.value = undefined
   if (source.value !== 'pi') search.value = ''
+}, { flush: 'sync' })
+watch(key, () => {
+  testEffort.value = undefined
+  clearDirectEfforts()
 }, { flush: 'sync' })
 watch([key, proxy, portText], () => { remote.value = undefined }, { flush: 'sync' })
 
@@ -202,8 +227,12 @@ async function perform<T>(kind: Operation, request: () => Promise<T>, accept: (v
       catalog.value = []
       void loadPiPath()
     }
-    error.value = localPi && reason === 'timeout'
-      ? '等待 Pi CLI 响应超时。请检查本机 Pi 能否正常启动后重试。' : aiError(reason)
+    if (kind === 'efforts' && reason !== 'stale') {
+      error.value = '未能读取 Pi 档位。仍可使用服务默认。'
+    } else {
+      error.value = localPi && reason === 'timeout'
+        ? '等待 Pi CLI 响应超时。请检查本机 Pi 能否正常启动后重试。' : aiError(reason)
+    }
   } finally {
     if (current === generation) operation.value = undefined
     if (kind === 'write') emit('busy', false)
@@ -212,6 +241,7 @@ async function perform<T>(kind: Operation, request: () => Promise<T>, accept: (v
 function cancel() {
   if (sending.value) void cancelAi()
   notice.value = operation.value === 'probe' ? '已停止等待版本检测。'
+    : operation.value === 'efforts' ? '已取消读取 Pi 档位。'
     : operation.value === 'catalog' ? '已取消读取 Pi 模型。' : aiError('cancelled')
   generation++
   operation.value = undefined
@@ -270,6 +300,7 @@ function probePi() {
 }
 function refresh() {
   if (busy.value || !piLocated.value) return
+  testEffort.value = undefined
   checks.value = []
   catalog.value = []
   void perform('catalog', () => aiChoices('pi'), choices => {
@@ -285,6 +316,27 @@ function refresh() {
     }
   })
 }
+function readPiEfforts() {
+  const status = state.value
+  const config = candidate.value
+  if (!status || config?.source !== 'pi' || !ready.value || busy.value) return
+  testEffort.value = undefined
+  checks.value = []
+  void perform('efforts', () => refreshPiEffort(status, { ...config }, true), levels => {
+    notice.value = levels.length ? '已更新 Pi 档位。' : 'Pi 未提供可选档位，使用服务默认。'
+  })
+}
+function saveLevels(mode: 'auto' | 'manual' | 'disabled', levels: string[]) {
+  const status = state.value
+  const config = candidate.value
+  if (!status || status.effortUnavailable || config?.source !== 'custom' || !validAddress.value || !validModel.value || busy.value) return
+  void perform('write', () => saveEffortRule(status, config, mode, levels), result => {
+    state.value = result
+    testEffort.value = undefined
+    checks.value = []
+    notice.value = mode === 'auto' ? '已恢复自动识别档位。' : '已保存此模型的档位设置。'
+  })
+}
 function select(id: AiSource | 'rules') {
   if (busy.value || id === source.value) return
   edit(null)
@@ -298,18 +350,32 @@ function select(id: AiSource | 'rules') {
 function list() {
   if (candidate.value?.source !== 'custom' || !canRequest.value || busy.value) return
   const config = { ...candidate.value, model: '' }
+  testEffort.value = undefined
   checks.value = []
   remote.value = undefined
   void perform('list', () => listModels(config, key.value), ids => {
     search.value = ''
     remote.value = ids
+    if (key.value) notice.value = '已读取模型。使用新密钥时只列出型号，保存连接并重新拉取后才采用服务商提供的档位。'
   })
 }
 function test(all: boolean) {
   if (!candidate.value || !ready.value || busy.value) return
   const config = { ...candidate.value }
+  const effort = testEffort.value
   checks.value = []
-  void perform(all ? 'test' : 'connect', () => testModel(config, key.value, all), results => { checks.value = results })
+  void perform(all ? 'test' : 'connect', () => effort
+    ? testModel(config, key.value, all, effort, state.value) : testModel(config, key.value, all), results => { checks.value = results })
+}
+function updateFavorite(remove?: AiConfig) {
+  const status = state.value
+  const config = remove ?? candidate.value
+  if (!status || status.libraryUnavailable || !config || busy.value || (!remove && !canAddFavorite.value)) return
+  // Only the library changes. Keep the draft, any unsaved key and its test results intact.
+  void perform('write', () => saveFavorite(status, { ...config }, !!remove), result => {
+    state.value = result
+    notice.value = remove ? '已移出常用。当前模型和密钥未变。' : '已加入常用。当前模型未变。'
+  })
 }
 function preview(action: Review) {
   if (busy.value) return
@@ -353,7 +419,7 @@ function commit() {
     <div class="current panel">
       <div class="row">
         <h2><SlidersHorizontal :size="16" aria-hidden="true" />AI 服务</h2>
-        <p>监控分析和 Chrome 标签整理共用一个模型。每次发送前分别核对数据。</p>
+        <p>监控分析和 Chrome 标签整理共用一个默认模型。可将其他模型加入常用，发送前临时切换。</p>
       </div>
       <template v-if="state">
         <div class="row" id="ai-current">
@@ -389,6 +455,24 @@ function commit() {
             <Undo2 :size="14" aria-hidden="true" />选回上一个
           </button>
         </div>
+        <p v-if="state.libraryUnavailable" class="error" role="alert">常用模型与连接暂不可用。仍可保存连接和切换全局模型。</p>
+        <details v-else-if="favorites.length && !review" id="ai-favorites">
+          <summary>常用模型与连接 · {{ favorites.length }} / {{ favoriteLimit }}</summary>
+          <p v-if="key">有未保存的密钥。请先保存连接或清空密钥，再载入常用项。</p>
+          <p v-else>载入后可编辑，确认使用后才会切换全局模型。移出常用会保留密钥。</p>
+          <div class="favorite-list">
+            <div v-for="(item, index) in favorites" :key="JSON.stringify(item)" class="row" role="group"
+              :aria-labelledby="'ai-favorite-' + index">
+              <div class="detail" :id="'ai-favorite-' + index">
+                <strong><bdi>{{ label(item) }}</bdi>{{ item.model ? '' : ' · 未选模型' }}</strong>
+                <small v-if="state.inactiveFavorites?.includes(index)" class="error">原 Pi 程序已变更或不可用。请重新读取 Pi 模型，核对后更新常用项。</small>
+                <small><bdi>{{ item.baseUrl }}</bdi> · {{ protocols[item.api] }} · {{ authLabel(item) }} · {{ aiRoute(item) }}</small>
+              </div>
+              <button type="button" class="load-favorite" :disabled="busy || !!key" @click="edit(item)">载入编辑</button>
+              <button type="button" class="remove-favorite" :disabled="busy" @click="updateFavorite(item)">移出常用</button>
+            </div>
+          </div>
+        </details>
       </template>
       <p v-else-if="operation === 'read'" role="status">正在读取本机设置…</p>
       <p v-if="notice" role="status" class="open">{{ notice }}</p>
@@ -413,6 +497,7 @@ function commit() {
         <p v-if="review.kind === 'connection'">仅保存连接和候选模型，不发起请求。当前模型和网络设置保持不变。要启用此连接，请点「保存并使用模型」。</p>
         <template v-else>
           <p :class="{ error: failed }">{{ testSummary }}{{ failed ? '。应用后，该模型可能无法完成任务。' : '' }}</p>
+          <p v-if="testEffort && checks.length">本次测试的思考强度为「{{ effortLabel(testEffort) }}」，不会随模型保存。</p>
           <p>确认后，监控分析和标签整理都将使用这个模型和上方网络设置。{{ viaProxy ? '代理连接失败时不会回退到直连。' : '' }}应用设置不会发送监控数据或标签。</p>
         </template>
         <p v-if="review.kind === 'connection' && key && state.current?.auth === 'bearer' && state.current.baseUrl === draft.baseUrl">
@@ -481,7 +566,7 @@ function commit() {
             </button>
           </div>
           <p>请仅使用可信的 Pi 程序和配置。Pi 会按自身设置处理授权和请求，并附加日期和临时工作目录路径，路径可能含用户名。</p>
-          <p v-if="!catalog.length && draft.model">测试或应用前，请先读取 Pi 模型，核对保存的接收地址和接口是否仍然可用。</p>
+          <p v-if="!catalog.length && draft.model">加入常用、测试或应用前，请先读取 Pi 模型，核对保存的接收地址和接口是否仍然可用。</p>
         </template>
         <template v-else>
           <div class="fields">
@@ -571,15 +656,36 @@ function commit() {
               <small>{{ candidate && sameModel(candidate, state.current) && !key ? '当前模型' : '待应用模型' }}</small>
               <strong><bdi>{{ validModel ? label(draft) : draft.source === 'pi' ? '请从列表选择模型' : '请选择或输入模型 ID' }}</bdi></strong>
               <small v-if="validAddress"><bdi>{{ draft.baseUrl }}</bdi> · {{ protocols[draft.api] }} · {{ key ? '使用新密钥' : authLabel(draft) }} · {{ route }}</small>
+              <small v-if="!state.libraryUnavailable && needsSavedKey">请先保存连接并关联密钥，再加入常用。</small>
+              <small v-else-if="!isFavorite && !needsPiApproval && favorites.length >= favoriteLimit">常用项已满，请先移出一项。</small>
             </div>
             <small v-if="validModel && !sending" class="row" :class="{ error: failed, open: checks.length && !failed }">
               <CircleAlert v-if="failed" :size="15" aria-hidden="true" />
               <CircleCheck v-else-if="checks.length" :size="15" aria-hidden="true" />
               {{ testSummary }}
             </small>
+            <button type="button" id="ai-add-favorite" :disabled="busy || !canAddFavorite" @click="updateFavorite()">
+              <Star :size="15" aria-hidden="true" />
+              {{ needsPiApproval ? '用当前 Pi 更新常用项' : isFavorite ? '已加入常用' : !draft.model && draft.source === 'custom' ? '加入常用连接' : '加入常用' }}
+            </button>
           </div>
+          <template v-if="candidate && validModel && validAddress">
+            <AiEffortSettings v-if="candidate.source === 'custom'" :config="candidate" :status="state" :busy="busy" @save="saveLevels" />
+            <div v-else class="row">
+              <small class="detail">思考强度 · {{ effortSource(candidate, state) }}</small>
+              <button type="button" id="ai-pi-efforts" :disabled="busy || !ready" @click="readPiEfforts">
+                <RefreshCw :size="14" aria-hidden="true" />{{ efforts.length ? '刷新' : '读取' }} Pi 档位
+              </button>
+            </div>
+          </template>
           <div class="row">
             <p class="detail">测试 · {{ route }}，可能计费。连接测试使用固定短句，能力测试还发送 3 个虚构页面和一组模拟指标。均不读取真实标签或监控数据。</p>
+            <label v-if="efforts.length">思考强度 · 仅本次测试
+              <select id="ai-test-effort" v-model="testEffort" :disabled="busy">
+                <option :value="undefined">{{ effortLabel() }}</option>
+                <option v-for="effort in efforts" :key="effort" :value="effort">{{ effortLabel(effort) }}</option>
+              </select>
+            </label>
             <button type="button" id="ai-connect" :disabled="busy || !ready" @click="test(false)">测试连接</button>
             <button type="button" id="ai-test" :disabled="busy || !ready" @click="test(true)">
               <Activity :size="15" aria-hidden="true" />模型能力测试
@@ -597,7 +703,7 @@ function commit() {
           </div>
         </template>
         <div v-if="sending" class="row" role="status">
-          <p class="detail">{{ operation === 'catalog' ? '正在读取 Pi 模型' : operation === 'list' ? '正在拉取模型列表' : '正在测试候选模型' }} · 已等待 {{ elapsed }}</p>
+          <p class="detail">{{ activity }} · 已等待 {{ elapsed }}</p>
           <button type="button" id="ai-stop" @click="cancel">取消请求</button>
         </div>
         <div v-else class="buttons">
@@ -608,7 +714,8 @@ function commit() {
         </div>
       </div>
 
-      <details class="panel" v-if="state.savedBases.length" :open="missingBases.size > 0">
+      <AiUsage />
+      <details id="ai-credentials" class="panel" v-if="state.savedBases.length" :open="missingBases.size > 0">
         <summary>Windows 凭据管理器 · 已关联 {{ state.savedBases.length }} 个地址</summary>
         <small>打开设置时仅读取地址关联，使用时才读取密钥。</small>
         <div v-for="baseUrl in state.savedBases" :key="baseUrl" class="row">
@@ -635,6 +742,12 @@ function commit() {
 .detail { min-width: 0; flex: 1 1 215px; }
 .current .row > span { color: var(--muted); font-size: 13px; margin-right: 6px; }
 .current .row + .row, .report .row { border-top: 1px solid var(--border); padding-top: 8px; }
+#ai-favorites { font-size: 13px; }
+#ai-favorites summary { font-weight: 600; }
+#ai-favorites p { margin-top: 6px; }
+.favorite-list { max-height: 15rem; overflow: auto; padding: 0 5px; }
+.favorite-list .row { padding-bottom: 8px; }
+.favorite-list .detail { padding: 0; }
 .report .row + .row { margin-top: 8px; }
 .report p.error { flex-basis: 100%; }
 .sources, .fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }

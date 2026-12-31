@@ -112,26 +112,49 @@ pub fn perf_tray(window: &WebviewWindow) {
 }
 
 #[cfg(feature = "native-smoke")]
+fn wait_suspended(window: &WebviewWindow, expected: bool) {
+    use std::time::{Duration, Instant};
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows_core::Interface;
+
+    // TrySuspend completes asynchronously on the UI thread. Only the smoke
+    // worker waits, and all queries for this transition share one deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let (tx, rx) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |view| {
+                let mut suspended = Default::default();
+                let status = unsafe {
+                    view.controller()
+                        .CoreWebView2()
+                        .and_then(|core| core.cast::<ICoreWebView2_3>())
+                        .and_then(|v| v.IsSuspended(&mut suspended))
+                };
+                let _ = tx.send(status.map(|()| suspended.as_bool()));
+            })
+            .expect("could not dispatch WebView2 suspension query");
+        let suspended = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("missing WebView2 suspension callback")
+            .expect("WebView2 IsSuspended query failed");
+        if suspended == expected {
+            println!("WebView2 suspend query available=true suspended={suspended}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for WebView2 IsSuspended={expected}");
+}
+
+#[cfg(feature = "native-smoke")]
 pub fn perf_resume(window: &WebviewWindow) {
     assert!(!window.is_visible().unwrap());
+    wait_suspended(window, true);
     let (tx, rx) = std::sync::mpsc::channel();
     let app = window.app_handle().clone();
     window
-        .with_webview(move |view| {
-            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
-            use windows_core::Interface;
-            let mut suspended = Default::default();
-            let status = unsafe {
-                view.controller()
-                    .CoreWebView2()
-                    .and_then(|core| core.cast::<ICoreWebView2_3>())
-                    .and_then(|v| v.IsSuspended(&mut suspended))
-            };
-            println!(
-                "WebView2 suspend query available={} suspended={}",
-                status.is_ok(),
-                suspended.as_bool()
-            );
+        .with_webview(move |_| {
             let _ = tx.send(shortcuts::check_menu(&app).unwrap_or(false));
         })
         .unwrap();
@@ -139,6 +162,7 @@ pub fn perf_resume(window: &WebviewWindow) {
     println!("Hidden native submenu rebuilt twice");
     assert_eq!(window.state::<Visibility>().update(true, false), Some(true));
     suspend::update(window, true);
+    wait_suspended(window, false);
     let _ = window.emit_to(MAIN, "launcher-visibility", true);
 }
 
@@ -199,6 +223,17 @@ pub(crate) fn hide_to_tray(app: AppHandle) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn writing_history(app: &AppHandle) -> bool {
+    app.state::<quality::Service>().writing() || app.state::<traffic::Service>().writing()
+}
+
+fn drain_history(timeout: std::time::Duration, mut writing: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while writing() && started.elapsed() < timeout {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn confirm_exit(app: &AppHandle) -> bool {
     let gate = app.state::<crate::launch::batch::Gate>();
     let Ok(guard) = gate.acquire() else {
@@ -213,6 +248,23 @@ fn confirm_exit(app: &AppHandle) -> bool {
         chrome_history::stop(app);
         // Leave the gate closed between the dialog and the event loop exiting.
         std::mem::forget(guard);
+        // Shutdown has stopped new samples. Only wait for writes already in
+        // progress, never for a network request or a stalled pipe. Keep the
+        // event loop responsive and bound the wait even on a failing disk.
+        if writing_history(app) {
+            let handle = app.clone();
+            let deferred = std::thread::Builder::new()
+                .name("history-exit".into())
+                .spawn(move || {
+                    drain_history(std::time::Duration::from_secs(2), || {
+                        writing_history(&handle)
+                    });
+                    handle.exit(0);
+                });
+            if deferred.is_ok() {
+                return false;
+            }
+        }
     }
     confirmed
 }
@@ -467,6 +519,23 @@ pub(crate) fn setup(app: &mut tauri::App, primary: bool) -> tauri::Result<()> {
 mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+
+    #[test]
+    fn shutdown_only_waits_for_inflight_history_with_a_deadline() {
+        use std::time::Duration;
+        let mut polls = 0;
+        drain_history(Duration::from_secs(2), || {
+            polls += 1;
+            polls < 2
+        });
+        assert_eq!(polls, 2);
+        let mut timed_out = 0;
+        drain_history(Duration::ZERO, || {
+            timed_out += 1;
+            timed_out < 3
+        });
+        assert_eq!(timed_out, 1);
+    }
 
     #[test]
     fn only_hide_minimize_and_restore_change_visibility() {

@@ -3,6 +3,7 @@ fn main() {
         "preview_chromium",
         "check_port",
         "ai_status",
+        "ai_favorite",
         "ai_pi_info",
         "ai_pi_pick",
         "ai_choices",

@@ -157,7 +157,8 @@ watch(schedule, () => {
 
 const control = {
   ours: '由 LapraShift 控制', available: '扩展尚未接管',
-  other: '由其他扩展控制，请先在 Chrome 中暂停其代理控制。', policy: '由组织策略控制，无法切换。',
+  other: '由其他扩展控制。为防止停用它后旧设置重新生效，可在 LapraShift 扩展弹窗清除本扩展的旧设置。',
+  policy: '由组织策略控制，无法切换。',
 }
 const canSwitch = computed(() => ['ours', 'available'].includes(profile.value?.proxy.control ?? ''))
 const editing = ref(false)
@@ -653,6 +654,7 @@ async function submit(command: ChromeCommand) {
                   @click="editProxy">切换代理</button>
               </div>
               <form v-if="editing" class="stack proxy-form" @submit.prevent="previewProxy">
+                <small v-if="profile.proxy.control === 'available'">切换前请先暂停其他代理扩展。Chrome 可能未显示优先级较低的扩展。</small>
                 <div class="line">
                   <label><input v-model="mode" type="radio" name="mode" value="local" />本机代理</label>
                   <label><input v-model="mode" type="radio" name="mode" value="direct" />Chrome 直连</label>
