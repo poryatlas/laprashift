@@ -5,20 +5,28 @@
 # policy without installing a shell icon. Visible-window and five-minute
 # release acceptance measurements require separate runs.
 # monitor uses 64 synthetic flows, one app and four nodes every 5 seconds,
-# plus TCP to its own loopback listener every 30 seconds.
+# plus TCP to its own loopback listener every 30 seconds. The native fixture
+# reopens both temporary archives and verifies their contents on completion.
 # -ComparePolling adds a second window of the same duration with no interim
 # CIM reads. Use it for idle scenarios. The same process is older in this
 # second window, and matching endpoints cannot detect transient children.
+# For an eight-hour run use -Scenario monitor -SampleSeconds 28800 -IntervalSeconds 60.
+# Optional progress is newline-delimited JSON with counters only, never PIDs.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Executable,
     [ValidateRange(0, 300)] [int] $WarmupSeconds = 8,
-    [ValidateRange(5, 1800)] [int] $SampleSeconds = 35,
+    [ValidateRange(5, 86400)] [int] $SampleSeconds = 35,
+    [ValidateRange(1, 300)] [int] $IntervalSeconds = 1,
+    [string] $ProgressFile,
     [ValidateSet('foreground', 'tray', 'monitor')]
     [string[]] $Scenario = @('foreground', 'tray', 'monitor'),
     [switch] $ComparePolling
 )
 $ErrorActionPreference = 'Stop'
+if ($SampleSeconds % $IntervalSeconds -ne 0 -or $SampleSeconds / $IntervalSeconds -notin (5..1800)) {
+    throw 'Choose an exact number of intervals between 5 and 1800.'
+}
 if ($ComparePolling -and 'monitor' -in $Scenario) {
     throw 'Use -ComparePolling with -Scenario foreground or tray.'
 }
@@ -29,7 +37,7 @@ if ($fixture.Name -notmatch '^native_smoke(-[a-f0-9]+)?\.exe$' -or $fixture.PSIs
 
 function Read-LapraPerfCounters([Diagnostics.Process] $Launcher) {
     $filter = "IDProcess=$($Launcher.Id) OR Name LIKE 'msedgewebview2%'"
-    $fields = 'IDProcess','CreatingProcessID','ElapsedTime','WorkingSetPrivate','WorkingSet','PercentProcessorTime'
+    $fields = 'IDProcess','CreatingProcessID','ElapsedTime','WorkingSetPrivate','PrivateBytes','WorkingSet','PercentProcessorTime'
     $rows = @(Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process -Filter $filter -Property $fields -Verbose:$false)
     $ids = @($Launcher.Id)
     do {
@@ -40,7 +48,7 @@ function Read-LapraPerfCounters([Diagnostics.Process] $Launcher) {
     } while ($count -ne $ids.Count)
     $tree = @($rows | Where-Object IDProcess -in $ids | Sort-Object IDProcess)
     if ($Launcher.HasExited -or $tree.Count -lt 2 -or $Launcher.Id -notin $tree.IDProcess -or
-        $null -in $tree.WorkingSetPrivate -or $null -in $tree.WorkingSet -or
+        $null -in $tree.WorkingSetPrivate -or $null -in $tree.WorkingSet -or $null -in $tree.PrivateBytes -or
         $null -in $tree.ElapsedTime -or $null -in $tree.PercentProcessorTime) {
         throw 'Incomplete native_smoke and WebView2 counter set.'
     }
@@ -50,6 +58,9 @@ function Read-LapraPerfCounters([Diagnostics.Process] $Launcher) {
         Identity = ($tree | ForEach-Object { "$($_.IDProcess)-$($_.ElapsedTime)" }) -join ','
         Count = $tree.Count
         PrivateMB = ($tree | Measure-Object WorkingSetPrivate -Sum).Sum / 1000000
+        # A trimmed working set can hide growth in private committed memory.
+        PrivateCommitMB = ($tree | Measure-Object PrivateBytes -Sum).Sum / 1000000
+        HostPrivateCommitMB = $native.PrivateBytes / 1000000
         WorkingSetMB = ($tree | Measure-Object WorkingSet -Sum).Sum / 1000000
         CpuSeconds = ($tree | Measure-Object PercentProcessorTime -Sum).Sum / 10000000
         HostCpuSeconds = $native.PercentProcessorTime / 10000000
@@ -96,11 +107,31 @@ function Measure-LapraPerfScenario([string] $Mode) {
         $cpu = 0.0
         $nativeCpu = 0.0
         $stable = $true
-        $samples = for ($i = 1; $i -le $SampleSeconds; $i++) {
-            $remaining = 1000 * $i - $clock.ElapsedMilliseconds
+        $longest = 0.0
+        $samples = for ($i = 1; $i -le $SampleSeconds / $IntervalSeconds; $i++) {
+            $remaining = 1000 * $IntervalSeconds * $i - $clock.ElapsedMilliseconds
             if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
             $current = Read-LapraPerfCounters $launcher
             $now = $clock.Elapsed.TotalSeconds
+            $gap = $now - $elapsed
+            $longest = [math]::Max($longest, $gap)
+            if ($progressWriter) {
+                $progressWriter.WriteLine(([ordered]@{
+                    Scenario = $Mode
+                    ElapsedSeconds = [math]::Round($now, 3)
+                    GapSeconds = [math]::Round($gap, 3)
+                    PrivateMB = [math]::Round($current.PrivateMB, 2)
+                    PrivateCommitMB = [math]::Round($current.PrivateCommitMB, 2)
+                    HostPrivateCommitMB = [math]::Round($current.HostPrivateCommitMB, 2)
+                    SameTree = $current.Identity -eq $previous.Identity
+                    Processes = $current.Count
+                } | ConvertTo-Json -Compress))
+            }
+            # Never let a delayed counter query consume the next sample slot.
+            # This also applies to the five-minute idle budget measurement.
+            if ($gap -gt 2 * $IntervalSeconds -or $now -ge ($i + 1) * $IntervalSeconds) {
+                throw 'Continuity lost. Discard this run instead of backfilling samples.'
+            }
             $delta = $current.CpuSeconds - $previous.CpuSeconds
             if ($current.Identity -eq $previous.Identity -and $delta -ge 0) {
                 $stableSeconds += $now - $elapsed
@@ -135,7 +166,18 @@ function Measure-LapraPerfScenario([string] $Mode) {
         if ($done -notmatch '^PERF_DONE (\d+) (\d+)$') {
             throw 'Missing final service checks.'
         }
+        $ticks = [int] $Matches[1]
+        $probes = [int] $Matches[2]
+        # PERF_DONE counts committed samples, including warmup. Require at
+        # least 98% of the full periods in the measured window alone.
+        if ($Mode -eq 'monitor' -and (
+            $ticks -lt [math]::Ceiling(0.98 * [math]::Floor($SampleSeconds / 5)) -or
+            $probes -lt [math]::Ceiling(0.98 * [math]::Floor($SampleSeconds / 30))
+        )) {
+            throw 'Insufficient persisted monitoring samples.'
+        }
         $privateMB = @($samples.PrivateMB | Sort-Object)
+        $committed = @($samples.PrivateCommitMB | Sort-Object)
         $workingSetMB = @($samples.WorkingSetMB | Sort-Object)
         $p95 = [math]::Ceiling(0.95 * $samples.Count) - 1
         # One logical core = 100%. Leave the full-window value absent on
@@ -152,6 +194,8 @@ function Measure-LapraPerfScenario([string] $Mode) {
             Scenario = $Mode
             WarmupSeconds = $WarmupSeconds
             Samples = $samples.Count
+            IntervalSeconds = $IntervalSeconds
+            LongestGapSeconds = [math]::Round($longest, 3)
             ElapsedSeconds = [math]::Round($elapsed, 3)
             ProcessesAtStart = $first.Count
             StableTree = $stable
@@ -165,11 +209,13 @@ function Measure-LapraPerfScenario([string] $Mode) {
             MedianPrivateMB = [math]::Round(($privateMB[[math]::Floor(($samples.Count - 1) / 2)] + $privateMB[[math]::Floor($samples.Count / 2)]) / 2, 2)
             P95PrivateMB = [math]::Round($privateMB[$p95], 2)
             PeakPrivateMB = [math]::Round($privateMB[-1], 2)
+            P95PrivateCommitMB = [math]::Round($committed[$p95], 2)
+            PeakPrivateCommitMB = [math]::Round($committed[-1], 2)
             # WorkingSet also counts shared pages in each process.
             P95WorkingSetMB = [math]::Round($workingSetMB[$p95], 2)
             PeakWorkingSetMB = [math]::Round($workingSetMB[-1], 2)
-            TrafficTicksIncludingWarmup = [int] $Matches[1]
-            LoopbackProbesIncludingWarmup = [int] $Matches[2]
+            TrafficTicksIncludingWarmup = $ticks
+            LoopbackProbesIncludingWarmup = $probes
         }
         if ($ComparePolling) {
             $result.QuietSeconds = [math]::Round($quietSeconds, 3)
@@ -182,6 +228,9 @@ function Measure-LapraPerfScenario([string] $Mode) {
     } finally {
         if ($launcher) {
             if (!$launcher.HasExited) {
+                # A failed measurement still needs a normal fixture shutdown.
+                # EOF alone makes the native test report an unrelated panic.
+                try { $launcher.StandardInput.WriteLine('stop') } catch [IO.IOException] { }
                 $launcher.StandardInput.Close()
                 if (!$launcher.WaitForExit(5000)) {
                     $launcher.Kill()
@@ -210,6 +259,17 @@ function Measure-LapraPerfScenario([string] $Mode) {
     }
 }
 
-foreach ($mode in $Scenario) {
-    Measure-LapraPerfScenario $mode.ToLowerInvariant()
+$progressWriter = $null
+try {
+    if ($ProgressFile) {
+        $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProgressFile)
+        $stream = [IO.File]::Open($path, 'CreateNew', 'Write', 'Read')
+        $progressWriter = [IO.StreamWriter]::new($stream)
+        $progressWriter.AutoFlush = $true
+    }
+    foreach ($mode in $Scenario) {
+        Measure-LapraPerfScenario $mode.ToLowerInvariant()
+    }
+} finally {
+    if ($progressWriter) { $progressWriter.Dispose() }
 }
