@@ -6,8 +6,8 @@ $scriptPath = Join-Path $PSScriptRoot 'switch-windows-preview.ps1'
 $temp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd('\')
 $root = (New-Item -ItemType Directory -Path (Join-Path $temp ('LapraShift-switch-' + [guid]::NewGuid().ToString('N')))).FullName
 $install = Join-Path $root 'Windows [测试 1]'
-$from = '0.4.0-rc.5'
-$to = '0.4.0-rc.6'
+$from = '0.4.0-rc.8'
+$to = '0.4.0-rc.9'
 $options = @{ InstallDirectory = $install; ArchiveDirectory = $root; From = $from; To = $to }
 $reverse = @{ InstallDirectory = $install; ArchiveDirectory = $root; From = $to; To = $from }
 
@@ -48,7 +48,7 @@ function Confirm-TestInstallation([string] $Expected) {
             throw "Unexpected contents of $actual."
         }
     }
-    if ((Get-Content -LiteralPath "$install\pi\keep.txt") -ne 'keep') { throw 'Pi data changed.' }
+    if ((Get-FileHash -LiteralPath "$install\pi\keep.txt").Hash -ne $piHash) { throw 'Pi data changed.' }
     if (Get-ChildItem -LiteralPath $install -Recurse -Filter '*.partial') { throw 'Staging file left behind.' }
 }
 
@@ -63,7 +63,8 @@ function Confirm-SwitchFailure([scriptblock] $Action, [string] $Pattern) {
 
 try {
     $packages = @{}
-    foreach ($version in '0.4.0-preview.9','0.4.0-rc.2','0.4.0-rc.3','0.4.0-rc.4',$from,$to,'0.4.0','0.4.1','0.4.12') {
+    $older = @('0.4.0-preview.9','0.4.0-rc.2','0.4.0-rc.3','0.4.0-rc.4','0.4.0-rc.5','0.4.0-rc.6','0.4.0-rc.7')
+    foreach ($version in ($older + @($from,$to,'0.4.0','0.4.1','0.4.12'))) {
         $packages[$version] = New-TestPackage $version
     }
     $old = $packages[$from]
@@ -71,6 +72,7 @@ try {
     Copy-Item -LiteralPath $old -Destination $install -Recurse
     $null = New-Item -ItemType Directory -Path "$install\pi"
     Set-Content -LiteralPath "$install\pi\keep.txt" -Value 'keep'
+    $piHash = (Get-FileHash -LiteralPath "$install\pi\keep.txt").Hash
     foreach ($exe in 'LapraShift.exe','laprashift-chrome.exe') {
         $runningPath = Join-Path $install $exe
         Confirm-SwitchFailure {
@@ -81,7 +83,7 @@ try {
     & $scriptPath -From $from -To 0.4.0-preview.9 -InstallDirectory "$install\" -ArchiveDirectory $root -WhatIf
     foreach ($invalid in @(
         '0.4.0-rc.3\child','0.4.1/child',"0.4.0`n",'0.4.1 ','0.4','0.4.01','0.4.0-rc.03',
-        '0.4.0-beta.1','0.4.0-RC.4','0.4.1-rc.1','0.4.1-preview.1','0.4.0+build',
+        '0.4.0-beta.1','0.4.0-RC.4','0.4.0-rc.0','0.4.0-preview.0','0.4.1-rc.1','0.4.1-preview.1','0.4.0+build',
         '0.3.9','0.5.0','0.5.0-preview.1','1.4.0'
     )) {
         Confirm-SwitchFailure { & $scriptPath @options -To $invalid -WhatIf } 'ParameterArgumentValidationError'
@@ -122,10 +124,9 @@ try {
 
     # Exercise both directions across preview, RC, stable and patch boundaries.
     $current = $to
-    foreach ($next in @(
-        '0.4.0','0.4.1','0.4.12','0.4.1','0.4.0',$to,
-        $from,'0.4.0-rc.4','0.4.0-rc.3','0.4.0-rc.2','0.4.0-preview.9','0.4.0-rc.2','0.4.0-rc.3','0.4.0-rc.4',$from,$to
-    )) {
+    $roundTrip = @('0.4.0','0.4.1','0.4.12','0.4.1','0.4.0',$to,$from) +
+        $older[($older.Count - 1)..1] + $older + @($from,$to)
+    foreach ($next in $roundTrip) {
         & $scriptPath @options -From $current -To $next
         Confirm-TestInstallation $packages[$next]
         $current = $next

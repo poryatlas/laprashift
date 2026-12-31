@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const [mode, directory, ...extra] = process.argv.slice(2)
@@ -27,7 +27,7 @@ const files = new Map([
 ])
 
 function compare(path, expected) {
-  if (!readFileSync(path).equals(Buffer.from(expected))) throw new Error(`Content mismatch: ${path}`)
+  if (!readFileSync(path).equals(Buffer.from(expected))) throw new Error(`Content mismatch: ${basename(path)}`)
 }
 
 function addText(title, text) {
@@ -190,7 +190,7 @@ files.set('THIRD-PARTY.txt', Buffer.from(inventory.join('\n') + '\n'))
 for (const [file, expected] of files) {
   const path = join(portable, file)
   const stat = lstatSync(path, { throwIfNoEntry: false })
-  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error(`Expected regular file: ${path}`)
+  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error(`Expected regular file: ${basename(path)}`)
   if (mode === '--write') writeFileSync(path, expected)
   compare(path, expected)
 }

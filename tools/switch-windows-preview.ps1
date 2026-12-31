@@ -5,10 +5,10 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^0\.4\.(?:0-(?:preview|rc)\.)?(?:0|[1-9][0-9]*)\z', Options = 'None')]
+    [ValidatePattern('^0\.4\.(?:0|(?:0-(?:preview|rc)\.)?[1-9][0-9]*)\z', Options = 'None')]
     [string] $From,
     [Parameter(Mandatory)]
-    [ValidatePattern('^0\.4\.(?:0-(?:preview|rc)\.)?(?:0|[1-9][0-9]*)\z', Options = 'None')]
+    [ValidatePattern('^0\.4\.(?:0|(?:0-(?:preview|rc)\.)?[1-9][0-9]*)\z', Options = 'None')]
     [string] $To,
     [string] $InstallDirectory = (Join-Path $PSScriptRoot '..\Windows'),
     [string] $ArchiveDirectory = $PSScriptRoot,

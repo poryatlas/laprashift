@@ -29,6 +29,7 @@ Desktop.ini
 *.mobileprovision
 
 # Local diagnostics, settings snapshots and portable builds
+ChromeEnvironments/
 preferences*.json
 ai-service-v*.json
 ai-library-v*.json

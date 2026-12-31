@@ -1536,11 +1536,11 @@ dependencies = [
 
 [[package]]
 name = "lapra-core"
-version = "0.4.0-rc.6"
+version = "0.4.0-rc.9"
 
 [[package]]
 name = "laprashift"
-version = "0.4.0-rc.6"
+version = "0.4.0-rc.9"
 dependencies = [
  "lapra-core",
  "regex",
