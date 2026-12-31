@@ -42,7 +42,7 @@ ProxyBridge 更适合需要按进程处理流量、应用又不支持代理参�
 | 0.2 资源监控 | [sysinfo](https://docs.rs/sysinfo/latest/sysinfo/) 与已有原生实现对照 | 同一组应用测试路径缺失、PID 复用、CPU 采样间隔、查询增量与暂停后开销。无法确认归属的样本留空 |
 | 0.3 历史与趋势 | [rusqlite](https://docs.rs/rusqlite/latest/rusqlite/) 管理本地 SQLite，[uPlot](https://github.com/leeoniya/uPlot) 按需绘制时序图 | 历史关闭时不开库写入。验证断点、保留期、清空与批量写入。图表用相同缺测数据对照渲染成本，另提供文字摘要 |
 | Chrome 专项 | [WXT](https://github.com/wxt-dev/wxt) 构建扩展，[浏览器代理 API](https://developer.chrome.com/docs/extensions/reference/api/proxy) 与[标签管理](chrome.md)分开授权 | 先核对同资料多窗口影响，切换入口不得要求标签读取权限。扩展框架不改变浏览器代理作用范围 |
-| AI 专项 | [Pi AI](https://github.com/earendil-works/pi/blob/main/packages/ai/README.md)、用户已有 Pi 或[自定义兼容 API](ai-services.md) | 测最小组件增量、按需唤起与取消后的资源释放。共用一个全局模型，两个任务单独核对输入 |
+| AI 专项 | [Pi CLI 的 RPC 接口](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md) 或[自定义兼容 API](ai-services.md) | 验证按需唤起、模型选择、接收地址、取消和资源释放。共用一个全局模型，两个任务单独核对输入 |
 
 ## 界面演进
 
