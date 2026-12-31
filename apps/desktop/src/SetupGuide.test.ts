@@ -58,7 +58,7 @@ it('checks only unique, valid preset and saved ports and makes no launch selecti
   expect(guide.findAll('.ports li').map(item => item.text())).toEqual([
     '10808 · TCP 可连接', '10809 · TCP 未连通', '8080 · 检测失败',
   ])
-  for (const text of ['Discord · 已找到', 'T3 Code · 多个位置', 'Telegram Desktop · 未找到', 'Codex · 版本不同',
+  for (const text of ['Discord · 已找到', 'T3 Code · 多个位置', 'Telegram Desktop · 未找到', 'Codex · 安装未通过核验',
     '发现同名文件', 'TCP 连通无法证明代理可用']) expect(guide.text()).toContain(text)
   expect(guide.emitted('navigate')).toBeUndefined()
   await click('next')

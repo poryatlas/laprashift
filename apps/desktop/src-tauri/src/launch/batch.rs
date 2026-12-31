@@ -9,6 +9,7 @@ use crate::{
 use lapra_core::{plan_route, Capability, Route};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -52,13 +53,71 @@ pub(crate) struct Reading {
     error: Option<&'static str>,
 }
 
+enum CachedWatch {
+    Verified(settings::Watch),
+    Rejected(Instant),
+}
+#[derive(Default)]
+pub(super) struct Watches(std::collections::HashMap<String, (Saved, CachedWatch)>);
+impl Watches {
+    fn get(&mut self, item: &Saved) -> Result<(std::path::PathBuf, settings::Watch)> {
+        if let Some((old, watch)) = self.0.get(&item.key) {
+            if old == item {
+                match watch {
+                    CachedWatch::Verified(watch) => {
+                        if let Ok(path) = watch.current() {
+                            return Ok((path, watch.clone()));
+                        }
+                    }
+                    CachedWatch::Rejected(at) if at.elapsed() < Duration::from_secs(15) => {
+                        return Err("relink_incompatible");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.0.remove(&item.key);
+        // Bound repeated signature checks when a vendor update is incomplete.
+        // This cache is for polling only. Selection and launch always recheck.
+        let watch = item.watch().inspect_err(|&error| {
+            if error == "relink_incompatible" {
+                self.0.insert(
+                    item.key.clone(),
+                    (item.clone(), CachedWatch::Rejected(Instant::now())),
+                );
+            }
+        })?;
+        let path = watch.current()?;
+        self.0.insert(
+            item.key.clone(),
+            (item.clone(), CachedWatch::Verified(watch.clone())),
+        );
+        Ok((path, watch))
+    }
+}
+
+#[cfg(test)]
 fn read(entries: Vec<Saved>) -> Vec<Reading> {
+    read_selected(&entries, None, &mut Watches::default()).unwrap()
+}
+
+fn read_selected(
+    entries: &[Saved],
+    key: Option<&str>,
+    cache: &mut Watches,
+) -> Result<Vec<Reading>> {
+    cache
+        .0
+        .retain(|key, _| entries.iter().any(|e| e.key == *key));
     let mut paths = Vec::new();
+    let mut watches = Vec::new();
     let mut rows: Vec<_> = entries
         .iter()
+        .filter(|e| key.is_none_or(|key| key == e.key))
         .map(|item| {
-            let error = match Target::watched(Path::new(&item.path), &item.key) {
-                Ok(path) => {
+            let error = match item.unambiguous(entries).and_then(|_| cache.get(item)) {
+                Ok((path, watch)) => {
+                    watches.push(watch);
                     paths.push(path);
                     None
                 }
@@ -73,16 +132,16 @@ fn read(entries: Vec<Saved>) -> Vec<Reading> {
         .collect();
     if !paths.is_empty() {
         let mut samples = sample_many(&paths).into_iter();
-        for (row, item) in rows
+        for (row, watch) in rows
             .iter_mut()
-            .zip(entries)
-            .filter(|(row, _)| row.error.is_none())
+            .filter(|row| row.error.is_none())
+            .zip(watches)
         {
             match samples
                 .next()
                 .unwrap_or(Err("check_failed"))
                 .and_then(|sample| {
-                    Target::watched(Path::new(&item.path), &item.key)?;
+                    watch.current()?;
                     Ok(sample)
                 }) {
                 Ok(sample) => row.sample = Some(sample),
@@ -90,7 +149,10 @@ fn read(entries: Vec<Saved>) -> Vec<Reading> {
             }
         }
     }
-    rows
+    if key.is_some() && rows.is_empty() {
+        return Err("saved_changed");
+    }
+    Ok(rows)
 }
 
 #[tauri::command]
@@ -101,16 +163,10 @@ pub(crate) async fn sample_saved(
 ) -> Result<Vec<Reading>> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _session = state.try_lock().map_err(|_| "busy")?;
+        let mut session = state.try_lock().map_err(|_| "busy")?;
         visible(&window)?;
-        let mut entries = settings::entries(window.app_handle())?;
-        if let Some(key) = key {
-            entries.retain(|entry| entry.key == key);
-            if entries.is_empty() {
-                return Err("saved_changed");
-            }
-        }
-        Ok(read(entries))
+        let entries = settings::entries(window.app_handle())?;
+        read_selected(&entries, key.as_deref(), &mut session.watches)
     })
     .await
     .map_err(|_| "check_failed")?
@@ -125,6 +181,8 @@ pub(crate) enum Action {
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Row {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     key: String,
     pids: Vec<u32>,
     port: Option<u16>,
@@ -135,6 +193,7 @@ pub(crate) struct Row {
 }
 
 struct Item {
+    physical: Option<String>,
     entry: Saved,
     group: Option<restart::Group>,
     row: Row,
@@ -167,6 +226,7 @@ fn check_route(target: &Target, port: Option<u16>) -> Result<Route> {
 impl Item {
     fn new(entry: Saved) -> Self {
         let row = Row {
+            path: None,
             key: entry.key.clone(),
             skydive: entry.skydive,
             port: entry.port,
@@ -176,6 +236,7 @@ impl Item {
             error: None,
         };
         Self {
+            physical: None,
             entry,
             row,
             group: None,
@@ -184,6 +245,15 @@ impl Item {
 
     fn prepare(&mut self, action: Action, images: &mut HashSet<(u32, (u32, u32))>) -> Result<()> {
         let target = self.entry.resolve()?;
+        self.physical = target.binding();
+        self.row.path = Some(
+            target
+                .path
+                .to_str()
+                .ok_or("invalid_target")?
+                .trim_start_matches(r"\\?\")
+                .to_owned(),
+        );
         if !images.insert(target.image_id()?) {
             return Err("duplicate_image");
         }
@@ -214,7 +284,11 @@ impl Item {
         if !current.contains(&self.entry) {
             return Err("saved_changed");
         }
+        self.entry.unambiguous(current)?;
         let target = self.entry.resolve()?;
+        if self.physical.is_none() || self.physical != target.binding() {
+            return Err("target_changed");
+        }
         let route = plan_route(target.capability, false, self.entry.port)?;
         if action == Action::Restart {
             let group = self.group.as_ref().ok_or("stale_plan")?;
@@ -255,7 +329,7 @@ impl Pending {
                 .unwrap_or_else(|| "沿用原设置".to_owned());
             text.push_str(&format!(
                 "\n{}\n主进程 {} · 共 {} 个进程 · {}\n",
-                item.entry.path,
+                item.row.path.as_deref().ok_or("stale_plan")?,
                 group.main_pid(),
                 item.row.pids.len(),
                 route
@@ -316,7 +390,11 @@ impl Session {
         }
         let mut images = HashSet::new();
         for item in &mut items {
-            if let Err(err) = item.prepare(action, &mut images) {
+            if let Err(err) = item
+                .entry
+                .unambiguous(entries)
+                .and_then(|_| item.prepare(action, &mut images))
+            {
                 item.row.error = Some(err);
             }
         }

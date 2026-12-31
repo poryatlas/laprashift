@@ -9,11 +9,6 @@ use std::{
 type Result<T> = std::result::Result<T, &'static str>;
 const IMAGE: &str = "T3 Code (Beta).exe";
 const ALTERNATE: &str = "T3 Code.exe";
-// Signed T3 Tools Windows 0.1.18.0 beta, originally installed per user.
-pub const DIGEST: [u8; 32] = [
-    0x9d, 0xdc, 0x9f, 0x41, 0x31, 0xed, 0xe8, 0x04, 0x58, 0x68, 0xd3, 0xe3, 0x74, 0x1e, 0x9d, 0x40,
-    0x39, 0xfb, 0xe8, 0x94, 0xc7, 0x21, 0x9f, 0x7e, 0xa5, 0x46, 0x8b, 0xd6, 0xe1, 0xf0, 0x32, 0x33,
-];
 
 pub fn named(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
@@ -21,7 +16,7 @@ pub fn named(path: &Path) -> bool {
     })
 }
 
-fn installed() -> Result<PathBuf> {
+pub(crate) fn installed() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("t3_missing")?)
             .join("Programs")
@@ -31,7 +26,19 @@ fn installed() -> Result<PathBuf> {
 }
 
 pub fn matches_install(exe: &Path) -> Result<bool> {
-    same_path(exe, &installed()?)
+    if same_path(exe, &installed()?)? {
+        return Ok(true);
+    }
+    // Machine-wide installs may be selected explicitly. Do not scan program
+    // directories or silently move a preference between installations.
+    if let Some(base) = std::env::var_os("ProgramFiles") {
+        for folder in ["t3code", "T3 Code (Beta)"] {
+            if same_path(exe, &Path::new(&base).join(folder).join(IMAGE))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn running_image() -> Result<Option<PathBuf>> {

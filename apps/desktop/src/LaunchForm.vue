@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { Activity, CircleCheck, CircleAlert, Monitor, Network, Play, Terminal } from '@lucide/vue'
 import T3Environment from './T3Environment.vue'
-import { codexEvidence, codexLaunch, explain, time, usePortCheck, type Plan, type Target } from './session'
+import { codexEvidence, codexLaunch, explain, selectionExpired, time, usePortCheck, type Plan, type SelectionError, type Target } from './session'
 
 const props = defineProps<{
   target: Target | null, busy: boolean, submitting: boolean, initialPort: number | null
@@ -12,7 +12,7 @@ const emit = defineEmits<{
   launch: [plan: Plan, port: number | null]
   running: []
   blocked: [error: 'codex_busy' | 'codex_pending']
-  reselect: [error: 'discord_updated' | 't3_updated' | 'codex_updated']
+  reselect: [error: SelectionError]
 }>()
 const desktop = isTauri()
 const mode = ref<'inherit' | 'http'>(props.initialPort ? 'http' : 'inherit')
@@ -79,7 +79,7 @@ async function generatePreview() {
     if (disposed || current !== revision) return
     if (target && error === 'already_running') emit('running')
     else if (target && (error === 'codex_busy' || error === 'codex_pending')) emit('blocked', error)
-    else if (target && (error === 'discord_updated' || error === 't3_updated' || error === 'codex_updated')) emit('reselect', error)
+    else if (target && selectionExpired(error)) emit('reselect', error)
     else failure.value = target ? explain(error) : '未能生成参数。'
   } finally {
     preparing = false

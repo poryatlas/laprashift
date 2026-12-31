@@ -103,6 +103,25 @@ it('distinguishes matches, absent connections, missing data and shared-host proc
   expect(app.emitted('open')).toBeUndefined()
 })
 
+it('recognizes other x64 Codex package versions for display without labeling unrelated ChatGPT copies', async () => {
+  const path = 'D:/WindowsApps/OpenAI.Codex_27.123.4567.0_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+  const entries = [
+    path.toUpperCase(), path.replace('27.123.4567.0', '25.1020.102.0'),
+    path.replace('2p2nqsd0c76g0', 'anotherpublisher'), path.replace('x64', 'arm64'),
+    path.replace('27.123.4567.0', '27.123.beta.0'), 'D:/Apps/ChatGPT.exe',
+  ].map((path, index) => ({ key: String(index), path, port: null }))
+  command.mockResolvedValueOnce(entries.map(({ key }) => ({ key, sample, error: null })))
+  const app = open(entries)
+  await app.get('#home-refresh').trigger('click')
+  await flushPromises()
+  const rows = app.findAll('.home-row')
+  expect(rows.map(row => row.get('.quick bdi').text())).toEqual([
+    'ChatGPT / Codex', 'ChatGPT / Codex', 'ChatGPT', 'ChatGPT', 'ChatGPT', 'ChatGPT',
+  ])
+  expect(rows.filter(row => row.text().includes('共享宿主运行中'))).toHaveLength(2)
+  expect(rows[0].get('.quick').attributes('title')).toBe('保存时路径 · ' + entries[0].path)
+})
+
 it('shows only sustained recorder resource alerts and respects unavailable destinations', async () => {
   const app = open()
   const event: TrafficEvent = { at: sample.at, port: 10808, app: 'a', node: null, kind: 'cpu_high', value: 87 }

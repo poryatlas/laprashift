@@ -1,6 +1,8 @@
 //! Native application selection. IPC never accepts an executable path.
 use crate::{
-    codex, discord, t3, telegram,
+    codex, discord,
+    publisher::{self, Product},
+    t3, telegram,
     windows_snapshot::{discover, instances, snapshot, Snapshot},
 };
 use lapra_core::Capability;
@@ -75,18 +77,9 @@ pub(crate) fn local_exe(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn fingerprint(file: &mut File, digest: &[u8; 32]) -> Result<bool> {
-    file.rewind().map_err(|_| "target_changed")?;
-    let mut hash = Sha256::new();
-    let mut block = vec![0; 256 * 1024];
-    loop {
-        let n = file.read(&mut block).map_err(|_| "target_changed")?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&block[..n]);
-    }
-    Ok(hash.finalize().as_slice() == digest)
+fn signed_discord(path: &Path, image: &File) -> bool {
+    discord::build(path)
+        .is_some_and(|build| publisher::verified(image, path, Product::Discord(build)))
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -146,11 +139,16 @@ pub(crate) struct Target {
     pub path: PathBuf,
     pub capability: Capability,
     identity: Option<Identity>,
+    // Logical preference, never used to authorize a file or running process.
+    pub(crate) preference: Option<String>,
 }
 
 impl Target {
-    // A preference belongs to this exact image. File replacement, a changed
-    // build or a different installation must not silently inherit a route.
+    pub(crate) fn preference_key(&self) -> Option<String> {
+        self.preference.clone().or_else(|| self.binding())
+    }
+
+    // A pending launch, restart or resource sample pins one physical image.
     pub(crate) fn binding(&self) -> Option<String> {
         if matches!(
             self.capability,
@@ -214,6 +212,7 @@ impl Target {
                     path,
                     capability: Capability::InspectOnly,
                     identity: None,
+                    preference: None,
                 }),
                 Err("not_running") => {
                     let target = Self::installed(&codex::installed()?, Capability::CodexDesktop)?;
@@ -228,6 +227,7 @@ impl Target {
                 path: std::env::current_exe().map_err(|_| "invalid_target")?,
                 capability: Capability::VerifyArguments,
                 identity: None,
+                preference: None,
             },
             "file" => match pick_exe(owner)? {
                 Some(path) => Self::file(&path)?,
@@ -242,20 +242,19 @@ impl Target {
         local_exe(path)?;
         let path = fs::canonicalize(path).map_err(|_| "invalid_target")?;
         local_exe(&path)?;
-        let (mut image, identity) = open_image(&path)?;
+        let (image, identity) = open_image(&path)?;
         let codex = path
             .file_name()
             .is_some_and(|s| s.eq_ignore_ascii_case("ChatGPT.exe"))
-            && codex::matches_install(&path).unwrap_or(false)
-            && fingerprint(&mut image, &codex::DIGEST)?;
+            && codex::matches_install(&path).unwrap_or(false);
         let discord = path
             .file_name()
             .is_some_and(|s| s.eq_ignore_ascii_case("Discord.exe"))
             && discord::matches_install(&path).unwrap_or(false)
-            && fingerprint(&mut image, &discord::DIGEST)?;
+            && signed_discord(&path, &image);
         let t3 = t3::named(&path)
             && t3::matches_install(&path).unwrap_or(false)
-            && fingerprint(&mut image, &t3::DIGEST)?;
+            && publisher::verified(&image, &path, Product::T3);
         let telegram = path
             .file_name()
             .is_some_and(|s| s.eq_ignore_ascii_case("Telegram.exe"));
@@ -294,6 +293,7 @@ impl Target {
                 Capability::InheritOnly
             },
             identity: Some(identity),
+            preference: None,
         })
     }
 
@@ -328,24 +328,25 @@ impl Target {
     }
 
     pub fn verify_for_launch(&self) -> Result<Option<File>> {
-        let mut image = self.recheck()?;
-        if self.capability == Capability::CodexDesktop
-            && (!codex::matches_install(&self.path)?
-                || !fingerprint(image.as_mut().ok_or("target_changed")?, &codex::DIGEST)?)
-        {
-            return Err("codex_updated");
-        }
-        if self.capability == Capability::DiscordStable
-            && (!discord::matches_install(&self.path)?
-                || !fingerprint(image.as_mut().ok_or("target_changed")?, &discord::DIGEST)?)
-        {
-            return Err("discord_updated");
-        }
-        if self.capability == Capability::T3Code
-            && (!t3::matches_install(&self.path)?
-                || !fingerprint(image.as_mut().ok_or("target_changed")?, &t3::DIGEST)?)
-        {
-            return Err("t3_updated");
+        let image = self.recheck()?;
+        let file = || image.as_ref().ok_or("target_changed");
+        match self.capability {
+            Capability::CodexDesktop if !codex::matches_install(&self.path)? => {
+                return Err("codex_updated")
+            }
+            Capability::DiscordStable
+                if !discord::matches_install(&self.path)?
+                    || !signed_discord(&self.path, file()?) =>
+            {
+                return Err("discord_updated")
+            }
+            Capability::T3Code
+                if !t3::matches_install(&self.path)?
+                    || !publisher::verified(file()?, &self.path, Product::T3) =>
+            {
+                return Err("t3_updated")
+            }
+            _ => {}
         }
         Ok(image)
     }

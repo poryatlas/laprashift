@@ -1,5 +1,4 @@
-//! Windows Stable adapter. The build fingerprint is a compatibility key,
-//! measured from the signed local installation, never supplied by the UI.
+//! Track the newest signed Stable image under this user's installation.
 use crate::windows_snapshot::{candidates, discover, same_path};
 use lapra_core::{Capability, Route};
 use std::ffi::OsStr;
@@ -8,11 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 type Result<T> = std::result::Result<T, &'static str>;
-const BUILD: &str = "app-1.0.9275";
-pub const DIGEST: [u8; 32] = [
-    0x5b, 0x05, 0x07, 0x01, 0xfe, 0xfa, 0x46, 0x71, 0x33, 0x17, 0x62, 0x54, 0x0d, 0xbe, 0x76, 0x53,
-    0x6a, 0x6e, 0x7c, 0x05, 0x05, 0xf7, 0xda, 0xc6, 0xc7, 0x80, 0x93, 0x44, 0x29, 0xcf, 0x28, 0x13,
-];
 
 fn root() -> Result<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
@@ -20,12 +14,15 @@ fn root() -> Result<PathBuf> {
         .ok_or("discord_missing")
 }
 
-fn version(dir: &str) -> Option<[u32; 3]> {
+pub(crate) fn version(dir: &str) -> Option<[u32; 3]> {
     let mut parts = dir.strip_prefix("app-")?.split('.');
     let mut result = [0; 3];
     for value in &mut result {
         let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|c| c.is_ascii_digit())
+        {
             return None;
         }
         *value = part.parse().ok()?;
@@ -50,17 +47,26 @@ fn newest(root: &Path) -> Result<PathBuf> {
     latest.map(|(_, path)| path).ok_or("discord_missing")
 }
 
+pub(crate) fn installed() -> Result<PathBuf> {
+    newest(&root()?)
+}
+
+pub(crate) fn build(path: &Path) -> Option<[u32; 3]> {
+    let dir = path.parent()?.file_name()?.to_str()?;
+    let build = version(dir)?;
+    let expected = root().ok()?.join(dir).join("Discord.exe");
+    same_path(path, &expected).ok()?.then_some(build)
+}
+
 pub fn locate() -> Result<PathBuf> {
     match discover("discord") {
-        Err("not_running") => newest(&root()?),
+        Err("not_running") => installed(),
         other => other,
     }
 }
 
 pub fn matches_install(path: &Path) -> Result<bool> {
-    let root = root()?;
-    let expected = root.join(BUILD).join("Discord.exe");
-    Ok(same_path(path, &expected)? && same_path(path, &newest(&root)?)?)
+    Ok(build(path).is_some() && same_path(path, &installed()?)?)
 }
 
 // An updater or a different version can take over the same single instance.
@@ -177,9 +183,10 @@ mod tests {
 
     #[test]
     fn stable_directories_are_compared_numerically() {
-        assert!(version("app-1.0.10000") > version(BUILD));
+        assert!(version("app-1.0.10000") > version("app-1.0.9275"));
         for dir in [
             "app-1.0.9275-old",
+            "app-1.0.09275",
             "app-1.0.9275.1",
             "app-1.0",
             "xapp-1.0.9275",

@@ -29,7 +29,7 @@ import { useTraffic } from './traffic'
 import { useQuality, type QualityHint } from './quality'
 import { routeName, usePreferences, type Saved } from './preferences'
 import {
-  codexEdition, codexName, discordEdition, exitHint, explain, failedReport, savedName, t3Edition,
+  codexEdition, codexName, discordEdition, exitHint, explain, failedReport, savedName, savedPath, t3Edition,
   type Attempt, type Kind, type Plan, type Report, type Target,
 } from './session'
 
@@ -131,6 +131,7 @@ const form = ref<InstanceType<typeof LaunchForm>>()
 const saved = computed(() => settings.value?.entries.find(entry => entry.key === target.value?.binding))
 const selectedKey = ref('')
 const removing = ref('')
+const affectedGroups = computed(() => settings.value?.groups?.filter(g => g.keys.includes(removing.value)).map(g => g.name))
 const formRevision = ref(0)
 const writable = computed(() => settings.value && (!settings.value.warning || settings.value.warning === 'settings_damaged'))
 const selectionError = ref('')
@@ -396,7 +397,7 @@ async function edit() {
         <div class="favorites" v-if="settings?.entries.length">
           <h2><Bookmark :size="15" aria-hidden="true" />已保存</h2>
           <div v-for="entry in settings.entries" :key="entry.key" class="favorite">
-            <button :title="entry.path" type="button" :aria-pressed="entry.key === selectedKey"
+            <button :title="savedPath(entry.path)" type="button" :aria-pressed="entry.key === selectedKey"
               :disabled="busy" @click="select('file', entry)">
               <span>{{ savedName(entry.path, entry.skydive) }}
                 <small>下次 · {{ routeName(entry.port, entry.endpoint, settings.endpoints) }}</small>
@@ -407,8 +408,9 @@ async function edit() {
               <Trash2 :size="14" aria-hidden="true" />
             </button>
             <div v-if="removing === entry.key" class="confirm">
+              <bdi dir="ltr" class="path">{{ savedPath(entry.path) }}</bdi>
               <p>只移除本机偏好，保留应用和进程。</p>
-              <p v-if="settings.groups?.some(g => g.keys.includes(entry.key))">此应用也会从组合移除。空组合将自动删除。</p>
+              <p v-if="affectedGroups?.length">此应用也会从「{{ affectedGroups.join('」「') }}」移除。空组合将自动删除。</p>
               <button type="button" :disabled="busy" @click="removeSaved(entry.key)">确认移除</button>
               <button type="button" :disabled="busy" @click="removing = ''">取消</button>
             </div>
@@ -439,15 +441,18 @@ async function edit() {
           </p>
           <p v-else-if="kind === 'codex' || kind === 'skydive'">共享宿主未经验证，仅可检查当前实例，不含独立 CLI。</p>
           <p v-else-if="target.t3Proxy">
-            {{ t3Edition }} · 实验性代理。分流沿用代理工具的规则。本机测试中正常重启后，桌面重新连上转发服务和指定代理。模型请求的实际路径仍待验证。
+            {{ t3Edition }} · 实验性代理。分流沿用代理工具的规则。模型请求的实际路径仍待验证。
           </p>
           <p v-else-if="target.discordProxy">
-            {{ discordEdition }} · 实验性代理。本机测试中正常重启后，主进程和网络服务连上指定代理，网关就绪。消息同步、更新和语音通话仍待验证。
+            {{ discordEdition }} · 实验性代理。消息同步、更新和语音通话仍待验证。
           </p>
           <p v-else-if="kind === 'demo'">无窗口，仅核对收到的启动参数，不产生业务流量。</p>
           <p v-else-if="target.readOnly">此入口仅支持检查当前实例。版本或安装位置未经验证，无法指定代理。</p>
           <p v-else-if="target.telegram">仅沿用原设置，保留 Telegram Desktop 的内置代理。使用便携版时，请通过「选择 .exe」选中 Telegram.exe。</p>
           <p v-else>此版本的代理兼容性未知，仅可沿用原设置。请核对完整路径。</p>
+          <p v-if="target.codexProxy || target.t3Proxy || target.discordProxy">
+            应用升级后，启动台会在启动前复核身份。核验通过后自动沿用启动偏好和组合。
+          </p>
         </div>
         <div v-else-if="windows" class="intro">
           <MousePointerClick aria-hidden="true" :size="23" />

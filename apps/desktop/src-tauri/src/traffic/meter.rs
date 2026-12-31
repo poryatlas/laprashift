@@ -3,13 +3,11 @@
 use super::diagnostics::{self, Cache, Diagnostics};
 use super::source::{Flow, Frame};
 use crate::{
-    settings::Saved,
-    target::Target,
+    settings::{Saved, Watch},
     windows_snapshot::{traffic_samples, Sample},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 
 pub(super) const OTHER: &str = "~";
 pub(super) const MAX_ROUTES: usize = 128;
@@ -75,25 +73,37 @@ impl Observations {
             .or_insert_with(|| Some(key.to_owned()));
     }
 
+    #[cfg(test)]
     pub fn read(entries: &[Saved], port: u16) -> Self {
+        let watches = entries
+            .iter()
+            .filter_map(|item| Some((item.key.clone(), item.watch().ok()?)))
+            .collect();
+        Self::read_pinned(entries, port, &watches)
+    }
+
+    pub fn read_pinned(entries: &[Saved], port: u16, watches: &HashMap<String, Watch>) -> Self {
         let mut result = Self::default();
         let mut paths = Vec::new();
         let mut watched = Vec::new();
         for entry in entries {
-            if let Ok(path) = Target::watched(Path::new(&entry.path), &entry.key) {
+            if let Some((watch, path)) = watches
+                .get(&entry.key)
+                .and_then(|watch| Some((watch, watch.verify().ok()?)))
+            {
                 paths.push(path);
-                watched.push(entry);
+                watched.push((entry, watch));
             } else {
                 result.failed = true;
             }
         }
-        for (entry, reading) in watched.into_iter().zip(traffic_samples(&paths, port)) {
+        for ((entry, watch), reading) in watched.into_iter().zip(traffic_samples(&paths, port)) {
             let Ok(row) = reading else {
                 result.failed = true;
                 continue;
             };
             let key = &entry.key;
-            if Target::watched(Path::new(&entry.path), key).is_err() {
+            if watch.verify().is_err() {
                 result.failed = true;
                 continue;
             }

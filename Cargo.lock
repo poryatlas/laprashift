@@ -1536,11 +1536,11 @@ dependencies = [
 
 [[package]]
 name = "lapra-core"
-version = "0.4.0-rc.5"
+version = "0.4.0-rc.6"
 
 [[package]]
 name = "laprashift"
-version = "0.4.0-rc.5"
+version = "0.4.0-rc.6"
 dependencies = [
  "lapra-core",
  "regex",
@@ -1553,6 +1553,7 @@ dependencies = [
  "time",
  "tokio",
  "webview2-com",
+ "windows",
  "windows-core",
  "windows-sys 0.61.2",
 ]

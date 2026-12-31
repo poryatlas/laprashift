@@ -16,6 +16,36 @@ pub(super) fn background_options(command: &mut Command) {
         .creation_flags(CREATE_NO_WINDOW);
 }
 
+// The opt-ins for live restart trials authorize these builds only. Production
+// follows trusted updates, but must never broaden a test operator's consent.
+pub(super) fn require_trial_build(target: &Target) {
+    use sha2::{Digest, Sha256};
+    let expected = match target.capability {
+        Capability::DiscordStable => {
+            "5b050701fefa4671331762540dbe76536a6e7c0505f7dac6c780934429cf2813"
+        }
+        Capability::T3Code => "9ddc9f4131ede8045868d3e3741e9d4039fbe894c7219f7ea5468bd6e1f03233",
+        _ => panic!("no trial permission for this application"),
+    };
+    let mut image = target.verify_for_launch().unwrap().unwrap();
+    std::io::Seek::rewind(&mut image).unwrap();
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 32768];
+    loop {
+        let n = std::io::Read::read(&mut image, &mut buffer).unwrap();
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    let actual: String = digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
 /// Only available in the native unit-test executable. Neither the UI nor a
 /// normal test run may close Discord or opt in to a real client launch.
 #[test]
@@ -30,6 +60,7 @@ fn background_discord_cold_start() {
         .unwrap();
     let mut session = Session::default();
     let target = Target::select("discord", 0).unwrap().unwrap();
+    require_trial_build(&target);
     let selected = session.select(target, "discord").unwrap();
     assert!(selected.discord_proxy && !selected.running && !selected.read_only);
     let preview = session.prepare(selected.id, Some(port)).unwrap();
@@ -143,6 +174,7 @@ fn t3_desktop_trial() {
         return;
     }
     assert!(!selection.running);
+    require_trial_build(session.target(selection.id).unwrap());
     let preview = session.prepare(selection.id, Some(10808)).unwrap();
     assert_eq!(preview.args, route.chromium_args());
     assert_eq!(preview.t3_endpoint, route.http_uri());

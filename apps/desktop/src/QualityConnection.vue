@@ -2,7 +2,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ScanSearch } from '@lucide/vue'
-import { explain, savedName, time } from './session'
+import { explain, savedName, savedPath, time } from './session'
 import type { Sample } from './liveMonitor'
 import type { Saved } from './preferences'
 
@@ -52,7 +52,7 @@ async function inspect() {
       <h2>对照应用连接</h2>
       <select v-model="key" :disabled="reading" aria-label="选择对照应用">
         <option value="">选择已保存应用</option>
-        <option v-for="app in entries" :key="app.key" :value="app.key">{{ savedName(app.path, app.skydive) }} · {{ app.path }}</option>
+        <option v-for="app in entries" :key="app.key" :value="app.key">{{ savedName(app.path, app.skydive) }} · {{ savedPath(app.path) }}</option>
       </select>
       <button id="read-connection" type="button" :disabled="!selected || !visible || reading" @click="inspect">
         <ScanSearch :size="14" aria-hidden="true" />{{ reading ? '读取中…' : '读取连接' }}

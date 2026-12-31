@@ -431,6 +431,17 @@ pub(crate) async fn traffic_start(
         let main = app.clone();
         let handle = app.clone();
         let recorder = service.inner().clone();
+        // Authorise a specific image once. A release arriving mid-recording
+        // cannot acquire an existing monitor's process access or attribution.
+        let mut watches = std::collections::HashMap::new();
+        if !config.keys.is_empty() {
+            let entries = settings::entries(app)?;
+            for item in &entries {
+                if let Ok(watch) = item.unambiguous(&entries).and_then(|_| item.watch()) {
+                    watches.insert(item.key.clone(), watch);
+                }
+            }
+        }
         let fixed = config.clone();
         let view = service.start(
             config,
@@ -453,7 +464,7 @@ pub(crate) async fn traffic_start(
                 } else if let Ok(mut entries) = settings::entries(&handle) {
                     entries.retain(|s| allowed.contains(&s.key));
                     registered = Some(entries.iter().map(|s| s.key.clone()).collect());
-                    Observations::read(&entries, fixed.port)
+                    Observations::read_pinned(&entries, fixed.port, &watches)
                 } else {
                     Observations::default()
                 };

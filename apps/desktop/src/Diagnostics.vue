@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { Activity, CircleAlert, Info, RefreshCw } from '@lucide/vue'
 import T3Environment from './T3Environment.vue'
-import { codexEvidence, exitHint, explain, time, usePortCheck, type Attempt, type Report, type Target } from './session'
+import { codexEvidence, exitHint, explain, selectionExpired, time, usePortCheck, type Attempt, type Report, type Target } from './session'
 
 const props = defineProps<{
   target: Target
@@ -29,8 +29,7 @@ const mayHaveStarted = computed(() => !props.demo &&
   (original.value.request === 'submitted' || original.value.request === 'unknown' || pending.value))
 const possibleHandoff = computed(() => mayHaveStarted.value && snapshot.value?.processes.length === 0)
 const canPrepare = computed(() => !props.target.readOnly && !mayHaveStarted.value &&
-  original.value.error !== 'discord_updated' && original.value.error !== 't3_updated' &&
-  original.value.error !== 'codex_updated' && original.value.error !== 'codex_early_exit')
+  !selectionExpired(original.value.error) && original.value.error !== 'codex_early_exit')
 const running = computed(() => !!snapshot.value?.processes.length || latest.value.error === 'already_running')
 const hint = computed(() => canPrepare.value && running.value && exitHint(props.target))
 const reselectHost = computed(() => props.target.codexProxy &&

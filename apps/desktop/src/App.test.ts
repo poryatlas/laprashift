@@ -14,6 +14,7 @@ const prepare = vi.fn()
 const submit = vi.fn()
 const inspect = vi.fn()
 const preferences = vi.fn()
+const relink = vi.fn()
 const save = vi.fn()
 const remove = vi.fn()
 const pin = vi.fn()
@@ -76,6 +77,7 @@ beforeEach(() => {
   submit.mockReset().mockResolvedValue({ ...observation, request: 'submitted' })
   inspect.mockReset().mockResolvedValue(observation)
   preferences.mockReset().mockResolvedValue(empty)
+  relink.mockReset()
   save.mockReset().mockResolvedValue(empty)
   remove.mockReset().mockResolvedValue(empty)
   pin.mockReset().mockResolvedValue(empty)
@@ -87,6 +89,8 @@ beforeEach(() => {
     if (command === 'chrome_schedule_status') return scheduleStatus()
     if (command === 'chrome_schedule') return scheduleChange(args)
     if (command === 'read_preferences') return preferences()
+    if (command === 'preview_relink') return relink(args)
+    if (command === 'apply_relink') return save(args)
     if (command === 'quality_status') return { revision: 0, current: null }
     if (command === 'traffic_status') return { revision: 0, running: false, stopping: false }
     if (command === 'save_endpoint') return save(args)
@@ -206,6 +210,7 @@ it('keeps the shared-host choice when opening quality from a dashboard snapshot'
   const selected = app.get<HTMLSelectElement>('.compare select').element
   expect(selected.value).toBe(entry.key)
   expect(selected.selectedOptions[0].text).toContain('Skydive')
+  expect(selected.selectedOptions[0].text).toContain('保存时路径')
   expect(app.get<HTMLInputElement>('#quality-port').element.value).toBe('10809')
   expect(check).not.toHaveBeenCalled()
 })
@@ -297,6 +302,72 @@ it('does not apply a saved port to a replaced file or a stale selection', async 
   await flushPromises()
   expect(app.text()).toContain('重新选择')
   expect(app.find('#launch').exists()).toBe(false)
+})
+
+it('keeps the saved endpoint after the native selector verifies a newer Discord path under the same key', async () => {
+  const entry = { key: 'stable', path: discord.path, port: 10918, endpoint: 4 }
+  const updated = { ...discord, path: discord.path.replace('1.0.9275', '1.0.9999'), binding: entry.key }
+  preferences.mockResolvedValueOnce({ ...empty, entries: [entry], endpoints: [{ id: 4, name: '日常', port: 10918 }] })
+  select.mockResolvedValueOnce(updated)
+  const app = mount(App)
+  await flushPromises()
+  await app.get('.dashboard .quick').trigger('click')
+  await flushPromises()
+  expect(select).toHaveBeenCalledExactlyOnceWith({ key: entry.key })
+  expect(app.get('.path').text()).toBe(updated.path)
+  expect(app.get('.identity').text()).not.toContain('1.0.9275')
+  expect(app.get('.favorite button').attributes('title')).toBe('保存时路径 · ' + entry.path)
+  expect(app.get('#preferences').text()).toContain('日常 10918')
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({ id: updated.id, port: 10918 })
+  expect(save).not.toHaveBeenCalled()
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('explains a duplicate preset conflict and shows the exact path and affected groups before removal', async () => {
+  const first = { key: 'old', path: discord.path, port: 10808 }
+  const second = { key: 'new', path: discord.path.replace('9275', '9276'), port: 10809 }
+  preferences.mockResolvedValueOnce({ ...empty, entries: [first, second], groups: [{ id: 1, name: '办公', keys: [first.key] }] })
+  select.mockRejectedValueOnce('upgrade_conflict')
+  const app = await choose('discord')
+  const notice = app.get('.workspace [role="alert"]').text()
+  expect(notice).toContain('重复预设')
+  expect(notice).toContain('已保存')
+  expect(app.find('.identity').exists()).toBe(false)
+  await app.get('[aria-label="移除启动偏好"]').trigger('click')
+  expect(app.get('.confirm').text()).toContain(first.path)
+  expect(app.get('.confirm').text()).toContain('办公')
+  expect(app.get('.confirm').text()).not.toContain(second.path)
+  for (const fn of [remove, save, prepare, submit]) expect(fn).not.toHaveBeenCalled()
+})
+
+it('refreshes a relinked favorite and invalidates the previous launch draft without submitting it', async () => {
+  const entry = { key: 'host', path: codex.path, port: 10809 }
+  const current = { path: entry.path.replace('26.1218.6710.0', '27.103.1234.0'), binding: 'current-image' }
+  preferences.mockResolvedValueOnce({ ...empty, entries: [entry] })
+  select.mockResolvedValueOnce(codex)
+  sample.mockResolvedValue([])
+  relink.mockResolvedValueOnce(current)
+  save.mockResolvedValueOnce({ ...empty, entries: [{ ...entry, path: current.path }] })
+  const app = await choose('codex')
+  expect(app.get('.identity').text()).toContain(entry.path)
+  await app.get('#overview').trigger('click')
+  await flushPromises()
+  await app.get('.relink').trigger('click')
+  await flushPromises()
+  expect(relink).toHaveBeenCalledExactlyOnceWith({ key: entry.key })
+  expect(save).not.toHaveBeenCalled()
+  await app.get('#confirm-relink').trigger('click')
+  await flushPromises()
+  expect(save).toHaveBeenCalledExactlyOnceWith({ key: entry.key, binding: current.binding })
+  expect(app.get('.overview').text()).toContain('已重新关联')
+  expect(app.get('.open').attributes('title')).toContain(current.path)
+  expect(sample).toHaveBeenCalledTimes(2)
+  await app.get('#launch-page').trigger('click')
+  expect(app.find('.identity').exists()).toBe(false)
+  expect(app.get('.favorite button').attributes('title')).toContain(current.path)
+  expect(app.get('.favorite button').text()).toContain('10809')
+  expect(prepare).toHaveBeenCalledTimes(1)
+  expect(submit).not.toHaveBeenCalled()
 })
 
 it('leaves the launch draft intact when monitoring pauses on hide and restore', async () => {
@@ -610,6 +681,7 @@ it('keeps unverified Codex inspect-only even when the displayed package path mat
   select.mockResolvedValueOnce({ ...codex, codexProxy: false })
   const app = await choose('codex')
   expect(app.get('.identity').text()).toContain('未经验证')
+  expect(app.get('.identity').text()).not.toContain('自动沿用')
   expect(app.find('#preferences').exists()).toBe(false)
   expect(app.find('#launch').exists()).toBe(false)
   inspect.mockResolvedValueOnce({ ...observation, snapshot: { tcp: true, processes: [] } })
@@ -638,7 +710,7 @@ it('saves named and manual routes while the shared host runs, without waking or 
   await flushPromises()
   expect(save).toHaveBeenCalledExactlyOnceWith({ id: codex.id, port: 12080, endpointId: 4 })
   expect(app.get('.favorite button').text()).toContain('ChatGPT / Codex')
-  expect(app.get('.favorite button').attributes('title')).toBe(codex.path)
+  expect(app.get('.favorite button').attributes('title')).toBe('保存时路径 · ' + codex.path)
   expect(app.get('#preferences').text()).toContain('工作 12080')
   await app.get('#preferences').trigger('click')
   await app.get('.next select').setValue('true')
@@ -666,7 +738,8 @@ it('saves named and manual routes while the shared host runs, without waking or 
 it('previews a verified Codex cold start without adding proxy settings by default', async () => {
   select.mockResolvedValueOnce(codex)
   const app = await choose('codex')
-  expect(app.get('.identity').text()).toContain('OpenAI.Codex 26.1218.6710.0')
+  expect(app.get('.identity').text()).toContain('商店版 OpenAI.Codex（x64 正式版）')
+  expect(app.get('.identity').text()).toContain('启动前复核身份')
   expect(app.get('.path').text()).toBe(codex.path)
   expect(app.get('footer').text()).toContain('chatgpt-desktop.exe')
   expect(app.get('footer').text()).toContain('不会打开 Skydive')
@@ -683,7 +756,8 @@ it('previews a verified Codex cold start without adding proxy settings by defaul
 it('restores a saved Codex route and preserves the shared host preview in diagnostics', async () => {
   const entry = { key: 'host', path: codex.path, port: 10808 }
   preferences.mockResolvedValueOnce({ ...empty, entries: [entry] })
-  select.mockResolvedValueOnce(codex)
+  const updated = { ...codex, path: codex.path.replace('26.1218.6710.0', '27.102.1234.0') }
+  select.mockResolvedValueOnce(updated)
   const app = mount(App)
   await flushPromises()
   await app.get('.favorite button').trigger('click')
@@ -691,6 +765,8 @@ it('restores a saved Codex route and preserves the shared host preview in diagno
   expect(select).toHaveBeenCalledExactlyOnceWith({ key: 'host' })
   expect(prepare).toHaveBeenCalledExactlyOnceWith({ id: codex.id, port: 10808 })
   expect(app.get('.identity h2').text()).toBe('ChatGPT / Codex')
+  expect(app.get('.path').text()).toBe(updated.path)
+  expect(app.get('.identity').text()).not.toContain('26.1218.6710.0')
   const codes = [defaultArg, 'NODE_USE_ENV_PROXY=1', 'HTTP_PROXY', 'HTTPS_PROXY', 'http://127.0.0.1:10808', 'NO_PROXY']
   function expectHostPlan(selector: string) {
     const panel = app.get(selector)
@@ -758,10 +834,11 @@ it.each(['t3', 'file'] as const)('uses matched T3 capabilities for %s and inheri
   expect(select).toHaveBeenCalledExactlyOnceWith({ kind })
   expect(app.get('.path').text()).toBe(t3.path)
   const identity = app.get('.identity').text()
-  expect(identity).toContain('T3 Code (Beta) 0.1.18.0')
+  expect(identity).toContain('T3 Code (Beta)')
+  expect(identity).not.toContain('0.1.18.0')
   expect(identity).toContain('实验性代理')
   expect(identity).toContain('分流沿用代理工具')
-  expect(identity).toContain('正常重启后，桌面重新连上转发服务和指定代理')
+  expect(identity).toContain('自动沿用启动偏好和组合')
   expect(identity).toContain('模型请求的实际路径仍待验证')
   expect(app.get<HTMLInputElement>('input[value="inherit"]').element.checked).toBe(true)
   expect(app.find('input[value="http"]').exists()).toBe(true)
@@ -839,7 +916,7 @@ it('blocks submission when the T3 runtime environment is unsuitable even in inhe
 })
 
 it.each([
-  ['t3', 't3_missing', 'T3 Code (Beta) 0.1.18.0'],
+  ['t3', 't3_missing', 'T3 Code (Beta)'],
   ['telegram', 'telegram_missing', '便携版'],
 ] as const)('explains a missing %s installation without attempting any launch', async (kind, error, hint) => {
   select.mockRejectedValueOnce(error)
@@ -888,9 +965,9 @@ it.each(['discord', 'file'] as const)('uses native Discord support for %s and in
   select.mockResolvedValueOnce(discord)
   const app = await choose(kind)
   expect(app.get('.path').text()).toBe(discord.path)
-  expect(app.get('.identity').text()).toContain('Discord Stable 1.0.9275')
+  expect(app.get('.identity').text()).toContain('Windows 版 Discord Stable')
   expect(app.get('.identity').text()).toContain('实验性')
-  expect(app.get('.identity').text()).toContain('正常重启后，主进程和网络服务连上指定代理，网关就绪')
+  expect(app.get('.identity').text()).toContain('自动沿用启动偏好和组合')
   expect(app.get('.identity').text()).toContain('消息同步、更新和语音通话仍待验证')
   expect(app.get<HTMLInputElement>('input[value="inherit"]').element.checked).toBe(true)
   expect(app.find('input[value="http"]').exists()).toBe(true)
@@ -1024,11 +1101,13 @@ it.each([
   select.mockRejectedValueOnce(kind + '_missing')
   const app = await choose(kind)
   expect(app.get('[role="alert"]').text()).toContain('未找到受支持的')
+  expect(app.get('[role="alert"]').text()).not.toMatch(/1\.0\.9275|0\.1\.18\.0|26\.1218\.6710\.0/)
   select.mockResolvedValueOnce(target)
   prepare.mockRejectedValueOnce(kind + '_updated')
   await app.get('#' + kind).trigger('click')
   await flushPromises()
-  expect(app.get('[role="alert"]').text()).toContain('重新选择')
+  expect(app.get('[role="alert"]').text()).toContain('更新完成后重新选择')
+  expect(app.get('[role="alert"]').text()).toContain(kind === 'codex' ? '执行别名' : '数字签名')
   expect(app.find('#launch').exists()).toBe(false)
   expect(app.find('.identity').exists()).toBe(false)
   expect(submit).not.toHaveBeenCalled()
@@ -1050,6 +1129,19 @@ it.each([
   expect(prepare).toHaveBeenCalledTimes(1)
   expect(submit).toHaveBeenCalledTimes(1)
 })
+
+it.each([['target_changed', '文件已变化'], ['upgrade_conflict', '重复预设']])(
+  'discards a stale plan and selection on %s during preview without retrying', async (error, hint) => {
+    select.mockResolvedValueOnce(codex)
+    prepare.mockRejectedValueOnce(error)
+    const app = await choose('codex')
+    expect(app.get('.workspace [role="alert"]').text()).toContain(hint)
+    expect(app.find('.identity').exists()).toBe(false)
+    expect(app.find('#launch').exists()).toBe(false)
+    expect(prepare).toHaveBeenCalledTimes(1)
+    expect(submit).not.toHaveBeenCalled()
+  },
+)
 
 it.each([
   [{ snapshot: null, error: 'access_denied' }, '权限不足'],

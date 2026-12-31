@@ -189,6 +189,8 @@ struct SampleTarget<'a> {
     exe: &'a Path,
     normalized: Vec<u16>,
     name: Vec<u16>,
+    tracks_updates: bool,
+    alternate_name: Vec<u16>,
     processes: Result<Vec<Instance>>,
     ports: BTreeMap<u16, usize>,
     clients: Vec<(bool, u16)>,
@@ -206,10 +208,20 @@ impl<'a> SampleTarget<'a> {
                 return Ok(());
             }
         }
+        let tracks_updates = crate::settings::upgrade::tracks_updates(exe);
+        let alternate_name = if tracks_updates && name.eq_ignore_ascii_case("ChatGPT.exe") {
+            "Codex.exe"
+        } else if tracks_updates && crate::t3::named(exe) {
+            "T3 Code.exe"
+        } else {
+            ""
+        };
         targets.push(Self {
             exe,
             normalized,
             name: name.encode_wide().collect(),
+            tracks_updates,
+            alternate_name: alternate_name.encode_utf16().collect(),
             processes: Ok(Vec::new()),
             ports: BTreeMap::new(),
             clients: Vec::new(),
@@ -251,28 +263,37 @@ fn collect_process(
     name: &[u16],
     mut read: impl FnMut() -> Result<(PathBuf, Instance)>,
 ) -> Result<()> {
-    let mut inspect = || read().map(|(path, owner)| (path_units(&path), owner));
     let mut candidate = None;
     for target in targets {
         let Ok(processes) = &mut target.processes else {
             continue;
         };
-        if !wide_eq(&target.name, name)? {
+        let same_name = wide_eq(&target.name, name)?;
+        if !same_name
+            && (target.alternate_name.is_empty() || !wide_eq(&target.alternate_name, name)?)
+        {
             continue;
         }
-        // Open each candidate only once, even for images with the same basename.
-        match candidate.take().unwrap_or_else(&mut inspect) {
-            Ok((path, instance)) if wide_eq(&target.normalized, &path)? => {
-                processes.push(instance);
-                break;
+        // A selected image may also conflict with another target in the batch.
+        // Check both in either order, opening the candidate only once.
+        let inspected = candidate
+            .get_or_insert_with(|| read().map(|(path, owner)| (path_units(&path), path, owner)));
+        match inspected {
+            Err(error) => target.processes = Err(*error),
+            Ok((normalized, _, instance)) if wide_eq(&target.normalized, normalized)? => {
+                processes.push(instance.clone());
             }
-            other => {
-                // Without a readable path we cannot rule out any same-name image.
-                if let Err(error) = &other {
-                    target.processes = Err(*error);
-                }
-                candidate = Some(other);
+            Ok((_, path, _))
+                if target.tracks_updates
+                    && (same_name
+                        || crate::t3::named(target.exe)
+                        || desktop_host("codex", path)) =>
+            {
+                // A prior build may own the single instance. An independent or
+                // embedded codex.exe is not evidence of a desktop host.
+                target.processes = Err("ambiguous_target");
             }
+            _ => {}
         }
     }
     Ok(())
@@ -843,6 +864,82 @@ mod tests {
         assert_eq!(repeated.clients, live.clients);
         assert_eq!(repeated.sample.identity, live.sample.identity);
         assert!(traffic_samples(&[], address.port()).is_empty());
+    }
+
+    #[test]
+    fn older_running_build_is_neither_idle_nor_attributed_to_an_update() {
+        let mut targets = Vec::new();
+        let host = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+        );
+        SampleTarget::register(&mut targets, host, 0).unwrap();
+        let name = "ChatGPT.exe".encode_utf16().collect::<Vec<_>>();
+        collect_process(&mut targets, &name, || {
+            Ok((
+                host.to_str().unwrap().replace("14179", "6710").into(),
+                process(51, "200"),
+            ))
+        })
+        .unwrap();
+        assert!(matches!(targets[0].processes, Err("ambiguous_target")));
+    }
+
+    #[test]
+    fn alternate_hosts_block_an_idle_sample_even_when_selected_first() {
+        let codex = PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+        );
+        let old_codex = PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.2.3.4_x64__2p2nqsd0c76g0\app\CODEX.EXE",
+        );
+        let t3 = crate::t3::installed().unwrap();
+        let old_t3 = t3.with_file_name("T3 Code.exe");
+        for (current, old) in [(codex, old_codex), (t3, old_t3)] {
+            for paths in [[&old, &current], [&current, &old]] {
+                let mut targets = Vec::new();
+                for (index, path) in paths.into_iter().enumerate() {
+                    SampleTarget::register(&mut targets, path, index).unwrap();
+                }
+                let name = old.file_name().unwrap().encode_wide().collect::<Vec<_>>();
+                let mut reads = 0;
+                collect_process(&mut targets, &name, || {
+                    reads += 1;
+                    Ok((old.clone(), process(51, "200")))
+                })
+                .unwrap();
+                assert_eq!(reads, 1);
+                for target in targets {
+                    if target.exe == old.as_path() {
+                        assert_eq!(target.processes.unwrap()[0].pid, 51);
+                    } else {
+                        assert!(matches!(target.processes, Err("ambiguous_target")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_alias_requires_a_readable_packaged_host_path() {
+        let host = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+        );
+        let mut targets = Vec::new();
+        SampleTarget::register(&mut targets, host, 0).unwrap();
+        let name = "codex.exe".encode_utf16().collect::<Vec<_>>();
+        for cli in [
+            PathBuf::from(r"C:\tools\codex.exe"),
+            host.with_file_name(r"resources\codex.exe"),
+        ] {
+            collect_process(&mut targets, &name, || {
+                Ok((cli.clone(), process(51, "200")))
+            })
+            .unwrap();
+        }
+        assert!(targets[0].processes.as_ref().unwrap().is_empty());
+        collect_process(&mut targets, &name, || Err("access_denied")).unwrap();
+        assert!(matches!(targets[0].processes, Err("access_denied")));
+        sample_ports(&mut targets, Some(10808), |_| panic!("no verified owners")).unwrap();
     }
 
     #[test]

@@ -12,7 +12,9 @@ use std::{
 use tauri::Manager;
 pub(crate) mod groups;
 pub(crate) mod transfer;
+pub(crate) mod upgrade;
 use groups::Group;
+pub(crate) use upgrade::Watch;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_SIZE: u64 = 256 * 1024;
@@ -71,7 +73,7 @@ impl Saved {
         // Saving is independent of running state, environment and reachability.
         // The launch workflow always checks those again.
         plan_route(target.capability, false, port)?;
-        let key = target.binding().ok_or("invalid_target")?;
+        let key = target.preference_key().ok_or("invalid_target")?;
         let _guard = target.verify_for_launch()?;
         let path = target
             .path
@@ -86,18 +88,6 @@ impl Saved {
             endpoint: None,
             skydive: false,
         })
-    }
-
-    pub(crate) fn resolve(&self) -> Result<Target> {
-        let target = Target::file(Path::new(&self.path)).map_err(|_| "saved_changed")?;
-        if target.binding().as_deref() != Some(&self.key) {
-            return Err("saved_changed");
-        }
-        if self.skydive {
-            validate_skydive(&target)?;
-        }
-        plan_route(target.capability, false, self.port).map_err(|_| "saved_changed")?;
-        Ok(target)
     }
 }
 
@@ -205,6 +195,13 @@ impl Preferences {
     fn put(&mut self, entry: Saved) -> Result<()> {
         if !self.matches_endpoint(&entry) {
             return Err("endpoint_changed");
+        }
+        if self
+            .entries
+            .iter()
+            .any(|old| old.key != entry.key && old.same_family(&entry))
+        {
+            return Err("upgrade_conflict");
         }
         if entry.skydive {
             self.version = 3;
@@ -617,16 +614,12 @@ pub(crate) async fn select_saved(
     key: String,
 ) -> Result<launch::Selection> {
     launch::run(state, move |session| {
-        let entry = app
-            .state::<State>()
-            .lock()
-            .map_err(|_| "settings_unavailable")?
-            .prefs
-            .entries
+        let entries = entries(&app)?;
+        let entry = entries
             .iter()
-            .find(|item| item.key == key)
-            .cloned()
+            .find(|e| e.key == key)
             .ok_or("saved_changed")?;
+        entry.unambiguous(&entries)?;
         session.select(
             entry.resolve()?,
             if entry.skydive { "skydive" } else { "file" },

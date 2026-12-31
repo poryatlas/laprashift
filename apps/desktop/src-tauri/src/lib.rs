@@ -18,6 +18,8 @@ mod legacy;
 mod node_proxy;
 mod probe;
 #[cfg(windows)]
+mod publisher;
+#[cfg(windows)]
 mod quality;
 #[cfg(windows)]
 mod restart;
@@ -203,6 +205,8 @@ fn build_with_context(
             settings::save_preference,
             settings::remove_preference,
             settings::select_saved,
+            settings::upgrade::preview_relink,
+            settings::upgrade::apply_relink,
             settings::set_resident,
             tray::hide_to_tray,
             tray::exit_launcher

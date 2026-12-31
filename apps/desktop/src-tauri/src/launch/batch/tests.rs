@@ -66,6 +66,52 @@ fn installed_codex_controls_are_passive() {
 }
 
 #[test]
+fn a_filtered_sample_still_checks_the_entire_app_list_for_conflicts() {
+    let mut a = entry(&env::current_exe().unwrap());
+    a.path = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe".into();
+    let mut b = a.clone();
+    b.key = "b".repeat(64);
+    b.path = b.path.replace("6710", "14179");
+    let mut cache = Watches::default();
+    let rows = read_selected(&[a, b.clone()], Some(&b.key), &mut cache).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].error, Some("upgrade_conflict"));
+    assert!(cache.0.is_empty());
+}
+
+#[test]
+fn a_failed_verification_throttles_only_polling_and_expires() {
+    let entry = entry(&env::current_exe().unwrap());
+    let mut cache = Watches::default();
+    let rejected = |time| (entry.clone(), CachedWatch::Rejected(time));
+    cache.0.insert(entry.key.clone(), rejected(Instant::now()));
+    assert!(matches!(cache.get(&entry), Err("relink_incompatible")));
+    assert!(entry.resolve().is_ok());
+    cache.0.insert(
+        entry.key.clone(),
+        rejected(Instant::now() - Duration::from_secs(16)),
+    );
+    assert!(cache.get(&entry).is_ok());
+}
+
+#[test]
+fn changed_image_invalidates_a_watch_and_an_already_prepared_action() {
+    let saved = entry(&env::current_exe().unwrap());
+    let mut cache = Watches::default();
+    cache.get(&saved).unwrap();
+    let mut changed = saved.clone();
+    changed.path.push_str(".missing");
+    assert!(cache.get(&changed).is_err());
+    assert!(cache.0.is_empty());
+    let mut item = Item::new(saved.clone());
+    item.physical = Some("previous-build".into());
+    assert_eq!(
+        item.execute(&[saved], Action::Restart),
+        Err("target_changed")
+    );
+}
+
+#[test]
 fn stale_selection_and_replays_fail_closed() {
     let mut session = Session::default();
     let current = entry(&env::current_exe().unwrap());

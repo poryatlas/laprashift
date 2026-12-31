@@ -9,7 +9,7 @@ import { requestSample, type Sample } from './liveMonitor'
 import type { Page } from './navigation'
 import { routeName, type Preferences, type Saved } from './preferences'
 import type { QualityHint } from './quality'
-import { codexName, explain, savedName } from './session'
+import { codexName, explain, savedName, savedPath } from './session'
 import { category, eventNames, eventValue } from './trafficEvents'
 import { historyDate, size, type TrafficEvent } from './trafficReport'
 
@@ -169,7 +169,7 @@ function refresh() {
         </p>
         <div class="home-list" :class="{ sampled: readings }">
           <div v-for="{ entry, name, shared, sample, error } in rows" :key="entry.key" class="home-row">
-            <button class="quick" type="button" :title="entry.path" :disabled="!visible || reading || unavailable('launch')"
+            <button class="quick" type="button" :title="savedPath(entry.path)" :disabled="!visible || reading || unavailable('launch')"
               @click="error === 'saved_changed' ? emit('reselect') : emit('open', entry)">
               <span>
                 <bdi>{{ name }}</bdi>

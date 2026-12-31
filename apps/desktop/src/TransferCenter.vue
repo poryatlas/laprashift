@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { ArchiveRestore, Bookmark, DatabaseBackup, Undo2 } from '@lucide/vue'
 import LegacyHistory from './LegacyHistory.vue'
 import { routeName, type Preferences } from './preferences'
-import { explain, savedName } from './session'
+import { explain, savedName, savedPath } from './session'
 
 const props = defineProps<{
   settings: Preferences
@@ -103,12 +103,12 @@ async function apply() {
           <p v-for="e in plan.next.endpoints" :key="e.id">入口 · {{ e.name }} · 127.0.0.1:{{ e.port }}</p>
           <div v-for="e in plan.next.entries" :key="e.key" class="entry">
             <strong>{{ savedName(e.path, e.skydive) }}</strong> · {{ routeName(e.port, e.endpoint, plan.next.endpoints) }}
-            <small>{{ e.path }}</small>
+            <small>{{ savedPath(e.path) }}</small>
           </div>
           <p v-for="g in plan.next.groups" :key="g.id">组合 · {{ g.name }} · {{ plan.next.entries.filter(e => g.keys.includes(e.key)).map(e => savedName(e.path, e.skydive)).join('、') }}</p>
         </details>
         <p v-if="damaged">恢复前会另存损坏原件，保留原有撤销点。本次恢复无法撤销。</p>
-        <p v-else-if="plan.changed">确认前不会写入。应用后覆盖上次撤销点，启动时会重新核实路径与版本。</p>
+        <p v-else-if="plan.changed">确认前不会写入。应用后覆盖上次撤销点，启动时会重新核实应用身份与路径。</p>
         <p v-else>与当前设置一致，无需写入。</p>
         <div class="buttons">
           <button v-if="plan.changed" id="apply-transfer" class="primary" type="button" :disabled="locked(plan.source)" @click="apply">{{ labels[plan.source] }}</button>

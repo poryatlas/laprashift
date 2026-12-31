@@ -1,6 +1,5 @@
 //! Bind the current user's MSIX registration and AppExecLink to one desktop build.
 use crate::target::local_exe;
-use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -11,6 +10,8 @@ use std::os::windows::{
 };
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use windows::Data::Xml::Dom::{XmlDocument, XmlLoadSettings};
+use windows_core::HSTRING;
 use windows_sys::Win32::Foundation::{
     APPMODEL_ERROR_NO_PACKAGE, ERROR_ACCESS_DENIED, ERROR_INSTALL_PACKAGE_NOT_FOUND,
     ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND, ERROR_PACKAGE_NOT_REGISTERED_FOR_USER,
@@ -22,7 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::{
-    GetPackagePathByFullName, GetPackagesByPackageFamily, PACKAGE_FULL_NAME_MAX_LENGTH,
+    GetPackagePathByFullName, GetPackagesByPackageFamily, GetStagedPackageOrigin,
+    PackageOrigin_Store, PACKAGE_FULL_NAME_MAX_LENGTH,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -31,16 +33,37 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
 
 const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
-const FULL_NAME: &str = "OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0";
+const PUBLISHER: &str = "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B";
+const MAX_MANIFEST: u64 = 256 * 1024;
 
-// AppxManifest.xml in FULL_NAME declares App and Skydive on app/ChatGPT.exe,
-// with uap10:Parameters="--open-skydive" for Skydive. Pin the whole document
-// so a different entry, argument or alias cannot be substituted.
-const MANIFEST_LEN: usize = 11_003;
-const MANIFEST_DIGEST: [u8; 32] = [
-    0xf4, 0x79, 0x56, 0xd6, 0x6e, 0x0c, 0x34, 0x3b, 0xfb, 0x66, 0xb9, 0x8c, 0xbb, 0x7a, 0x7f, 0xfe,
-    0x7b, 0xa3, 0x3d, 0xf8, 0x72, 0xa7, 0x55, 0x89, 0x51, 0x1a, 0x56, 0x8a, 0xb1, 0xbc, 0xce, 0xaf,
-];
+fn version(full_name: &str) -> Option<[u16; 4]> {
+    let input = full_name
+        .strip_prefix("OpenAI.Codex_")?
+        .strip_suffix("_x64__2p2nqsd0c76g0")?;
+    let mut parts = input.split('.');
+    let mut values = [0; 4];
+    for value in &mut values {
+        let part = parts.next()?;
+        *value = part.parse().ok()?;
+        if part != value.to_string() {
+            return None;
+        }
+    }
+    (parts.next().is_none() && values >= [26, 1218, 6710, 0]).then_some(values)
+}
+
+// Only classify the standard name and path. This is never proof of installation.
+pub(crate) fn build(path: &Path) -> Option<[u16; 4]> {
+    let folder = path.parent()?.parent()?;
+    let root = folder.parent()?;
+    let canonical = folder.join(r"app\ChatGPT.exe");
+    if !root.file_name()?.eq_ignore_ascii_case("WindowsApps")
+        || !crate::windows_snapshot::same_path(path, &canonical).ok()?
+    {
+        return None;
+    }
+    version(folder.file_name()?.to_str()?)
+}
 
 fn package_error(status: u32) -> &'static str {
     match status {
@@ -62,7 +85,11 @@ fn check_registration(status: u32, count: u32, name: &[u16]) -> Result<(), &'sta
                 .iter()
                 .position(|&c| c == 0)
                 .ok_or("instance_unknown")?;
-            if name[..end].iter().copied().eq(FULL_NAME.encode_utf16()) {
+            if String::from_utf16(&name[..end])
+                .ok()
+                .and_then(|s| version(&s))
+                .is_some()
+            {
                 Ok(())
             } else {
                 Err("codex_updated")
@@ -73,7 +100,7 @@ fn check_registration(status: u32, count: u32, name: &[u16]) -> Result<(), &'sta
 }
 
 /// The package image is used for identification only. Launch through the alias.
-pub(super) fn host() -> Result<PathBuf, &'static str> {
+fn registration() -> Result<PathBuf, &'static str> {
     let family: Vec<_> = FAMILY.encode_utf16().chain([0]).collect();
     let mut name = [0u16; PACKAGE_FULL_NAME_MAX_LENGTH as usize + 1];
     let mut len = name.len() as u32;
@@ -95,6 +122,13 @@ pub(super) fn host() -> Result<PathBuf, &'static str> {
         return Err("instance_unknown");
     }
 
+    let mut origin = 0;
+    // Bind to the OS-recorded Store origin for this exact registration.
+    if unsafe { GetStagedPackageOrigin(name.as_ptr(), &mut origin) } != ERROR_SUCCESS
+        || origin != PackageOrigin_Store
+    {
+        return Err("codex_updated");
+    }
     let mut root = vec![0u16; 32768];
     let mut len = root.len() as u32;
     // The checked full name is NUL-terminated and len is in UTF-16 units.
@@ -106,7 +140,16 @@ pub(super) fn host() -> Result<PathBuf, &'static str> {
         .iter()
         .position(|&c| c == 0)
         .ok_or("instance_unknown")?;
-    let path = PathBuf::from(OsString::from_wide(&root[..end])).join(r"app\ChatGPT.exe");
+    Ok(PathBuf::from(OsString::from_wide(&root[..end])))
+}
+
+// A cheap freshness check for cached monitoring snapshots. No activation.
+pub(crate) fn registered_image() -> Result<PathBuf, &'static str> {
+    Ok(registration()?.join(r"app\ChatGPT.exe"))
+}
+
+pub(super) fn host() -> Result<PathBuf, &'static str> {
+    let path = registered_image()?;
     local_exe(&path).map_err(|_| "codex_missing")?;
     let meta = fs::symlink_metadata(&path).map_err(|e| match e.kind() {
         io::ErrorKind::PermissionDenied => "access_denied",
@@ -116,35 +159,74 @@ pub(super) fn host() -> Result<PathBuf, &'static str> {
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err("codex_missing");
     }
+    manifest(&path, false)?;
     Ok(path)
 }
 
-fn check_manifest(bytes: &[u8]) -> Result<(), &'static str> {
-    if bytes.len() != MANIFEST_LEN || Sha256::digest(bytes).as_slice() != MANIFEST_DIGEST {
-        return Err("skydive_unavailable");
+// Read only the signed package's launch contract. Ignore unrelated changes to
+// capabilities, localization and additional registered applications.
+fn declares(xml: &str, skydive: bool) -> windows_core::Result<bool> {
+    let doc = XmlDocument::new()?;
+    let settings = XmlLoadSettings::new()?;
+    settings.SetProhibitDtd(true)?;
+    settings.SetResolveExternals(false)?;
+    doc.LoadXmlWithSettings(&HSTRING::from(xml), &settings)?;
+    let one = |xpath: &str| -> windows_core::Result<bool> {
+        Ok(doc.SelectNodes(&HSTRING::from(xpath))?.Length()? == 1)
+    };
+    if !one(&format!("/*[local-name()='Package']/*[local-name()='Identity' and @Name='OpenAI.Codex' and @ProcessorArchitecture='x64' and @Publisher='{PUBLISHER}']"))? {
+        return Ok(false);
     }
-    Ok(())
+    let apps =
+        "/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']";
+    let common = r"@EntryPoint='Windows.FullTrustApplication' and (@Executable='app/ChatGPT.exe' or @Executable='app\ChatGPT.exe')";
+    let app = format!("{apps}[@Id='App']");
+    let alias = format!("{app}/*[local-name()='Extensions']/*[local-name()='Extension' and @Category='windows.appExecutionAlias' and not(@*[local-name()='Parameters' or local-name()='Executable' or local-name()='EntryPoint'])]/*[local-name()='AppExecutionAlias']/*[local-name()='ExecutionAlias' and @Alias='chatgpt-desktop.exe']");
+    if !one(&app)?
+        || !one(&format!(
+            "{app}[{common} and not(@*[local-name()='Parameters'])]"
+        ))?
+        || !one(&alias)?
+    {
+        return Ok(false);
+    }
+    if !skydive {
+        return Ok(true);
+    }
+    let sky = format!("{apps}[@Id='Skydive']");
+    Ok(one(&sky)? && one(&format!("{sky}[{common} and @*[local-name()='Parameters' and namespace-uri()='http://schemas.microsoft.com/appx/manifest/uap/windows10/10']='--open-skydive']"))?)
 }
 
-pub(super) fn skydive_manifest(host: &Path) -> Result<File, &'static str> {
-    let root = host.ancestors().nth(2).ok_or("skydive_unavailable")?;
+pub(super) fn manifest(host: &Path, skydive: bool) -> Result<File, &'static str> {
+    let error = if skydive {
+        "skydive_unavailable"
+    } else {
+        "codex_updated"
+    };
+    let root = host.ancestors().nth(2).ok_or(error)?;
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ)
         .open(root.join("AppxManifest.xml"))
-        .map_err(|_| "skydive_unavailable")?;
-    let meta = file.metadata().map_err(|_| "skydive_unavailable")?;
-    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err("skydive_unavailable");
+        .map_err(|_| error)?;
+    let meta = file.metadata().map_err(|_| error)?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || meta.len() > MAX_MANIFEST
+    {
+        return Err(error);
     }
-    // One extra byte detects an appended suffix while bounding the read.
-    let mut bytes = Vec::with_capacity(MANIFEST_LEN + 1);
+    let mut xml = String::new();
     file.by_ref()
-        .take((MANIFEST_LEN + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "skydive_unavailable")?;
-    check_manifest(&bytes)?;
+        .take(MAX_MANIFEST + 1)
+        .read_to_string(&mut xml)
+        .map_err(|_| error)?;
+    if xml.len() as u64 > MAX_MANIFEST
+        || !declares(xml.trim_start_matches('\u{feff}'), skydive).unwrap_or(false)
+    {
+        return Err(error);
+    }
     Ok(file)
 }
 
@@ -243,14 +325,28 @@ pub(super) fn alias() -> Result<(PathBuf, File), &'static str> {
 mod tests {
     use super::*;
 
+    const FULL_NAME: &str = "OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0";
     #[test]
-    fn rejects_a_different_manifest_even_with_matching_entry_text() {
-        let mut other = br#"<Application Id="Skydive" Executable="app/ChatGPT.exe"
-            uap10:Parameters="--open-skydive"/>"#
-            .to_vec();
-        for len in [MANIFEST_LEN - 1, MANIFEST_LEN, MANIFEST_LEN + 1, 0] {
-            other.resize(len, b' ');
-            assert_eq!(check_manifest(&other), Err("skydive_unavailable"));
+    fn checks_declarations_instead_of_hashing_unrelated_metadata() {
+        let xml = r#"<Package xmlns:u="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"><Identity Name="OpenAI.Codex" ProcessorArchitecture="x64" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B"/><Applications>
+          <Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+          <Extensions><Extension Category="windows.appExecutionAlias"><AppExecutionAlias>
+          <ExecutionAlias Alias="chatgpt-desktop.exe"/></AppExecutionAlias></Extension></Extensions></Application>
+          <Application Id="Skydive" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication" u:Parameters="--open-skydive"/>
+          </Applications></Package>"#;
+        assert!(declares(xml, true).unwrap());
+        let changed = xml.replace("--open-skydive", "--other");
+        assert!(declares(&changed, false).unwrap());
+        assert!(!declares(&changed, true).unwrap());
+        for other in [
+            xml.replace(PUBLISHER, "CN=Other"),
+            xml.replace("app/ChatGPT.exe", "other.exe"),
+            xml.replace("chatgpt-desktop.exe", "other.exe"),
+            xml.replace("Id=\"App\"", "Id=\"App\" u:Parameters=\"--other\""),
+            xml.replace("Category=", "Executable=\"other.exe\" Category="),
+            xml.replace("Id=\"Skydive\"", "Id=\"App\""),
+        ] {
+            assert!(!declares(&other, false).unwrap());
         }
     }
 
@@ -275,10 +371,20 @@ mod tests {
             .encode_utf16()
             .chain([0])
             .collect();
-        assert_eq!(
-            check_registration(ERROR_SUCCESS, 1, &updated),
-            Err("codex_updated")
-        );
+        assert_eq!(check_registration(ERROR_SUCCESS, 1, &updated), Ok(()));
+        for other in ["6709", "00111", "99999", "0.0", "-1", "+7777"] {
+            assert_eq!(version(&FULL_NAME.replace("6710", other)), None);
+        }
+        for other in [
+            "arm64__2p2nqsd0c76g0",
+            "x64__other",
+            "x64__2p2nqsd0c76g0_extra",
+        ] {
+            assert_eq!(
+                version(&FULL_NAME.replace("x64__2p2nqsd0c76g0", other)),
+                None
+            );
+        }
     }
 
     fn link(fields: &[&str]) -> Vec<u8> {

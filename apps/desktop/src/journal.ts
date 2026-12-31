@@ -81,7 +81,7 @@ export function qualityTrend(points: Stats['trend'], at: number, hours: number) 
 
 // Only index the labels shown in the timeline. Never include paths or raw application keys.
 export function timeline(events: Entry[], entries: Saved[]) {
-  const names = new Map(entries.map(entry => [entry.key, savedName(entry.path.replaceAll('/', '\\'))]))
+  const names = new Map(entries.map(entry => [entry.key, savedName(entry.path)]))
   return events.map(({ at, source, level, label, app, skydive, port, node, detail }) => {
     const time = historyDate.format(at)
     const application = skydive ? 'Skydive' : app === null ? '' : app === '~' ? '未匹配应用' : names.get(app) || '未保存应用'

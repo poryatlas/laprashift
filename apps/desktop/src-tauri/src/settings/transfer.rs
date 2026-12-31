@@ -47,7 +47,10 @@ fn ensure_endpoint(next: &mut Preferences) -> Result<u32> {
 
 fn merge(next: &mut Preferences, mut entry: Saved, endpoint: u32) -> Result<()> {
     for old in &next.entries {
-        if old.key == entry.key || same_path(Path::new(&old.path), Path::new(&entry.path))? {
+        if old.key == entry.key
+            || old.same_family(&entry)
+            || same_path(Path::new(&old.path), Path::new(&entry.path))?
+        {
             return Err("transfer_kept");
         }
     }

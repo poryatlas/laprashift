@@ -27,8 +27,10 @@ const host = {
   key: 'host', port: 10808,
   path: 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe',
 }
+const verified = { binding: 'verified-image', path: host.path.replace('26.1218.6710.0', '27.411.1234.0') }
 const preview = { plan: 91, rows: [ready, skipped] }
 const read = vi.fn()
+const relink = vi.fn()
 const prepare = vi.fn()
 const submit = vi.fn()
 const cancel = vi.fn()
@@ -36,12 +38,14 @@ const change = vi.fn()
 beforeEach(() => {
   vi.useFakeTimers()
   read.mockReset().mockResolvedValue(snapshot)
+  relink.mockReset().mockResolvedValue(verified)
   prepare.mockReset().mockResolvedValue(preview)
   submit.mockReset().mockResolvedValue([{ ...ready, status: 'submitted' }, skipped])
   cancel.mockReset()
   change.mockReset().mockResolvedValue(true)
   mockIPC((name, payload) => {
     if (name === 'sample_saved') return read()
+    if (name === 'preview_relink') return relink(payload)
     if (name === 'prepare_batch') return prepare(payload)
     if (name === 'submit_batch') return submit(payload)
     if (name === 'cancel_batch') return cancel(payload)
@@ -65,6 +69,117 @@ it('opens an empty overview without polling and points to the picker', async () 
 
 const work = { id: 2, name: 'Work', keys: ['a'] }
 const chat = { id: 7, name: '聊天', keys: ['b'] }
+
+it('offers repair only for supported apps and explains where to find the right file', async () => {
+  const app = await open([...settings.entries, { key: 'other', path: 'C:\\Tools\\Other.exe', port: null }])
+  const buttons = app.findAll('.relink')
+  expect(buttons).toHaveLength(2)
+  await buttons[0].trigger('click')
+  await flushPromises()
+  expect(app.get('.relink-panel').text()).toContain('Program Files')
+  await app.get('#cancel-relink').trigger('click')
+  await buttons[1].trigger('click')
+  await flushPromises()
+  expect(app.get('.relink-panel').text()).toContain('Discord.exe，不能选择 Update.exe')
+})
+
+it('reviews the new image, route, groups and shared host entry before relinking once without a launch', async () => {
+  const entry = { ...host, skydive: true, endpoint: 1 }
+  const app = await open([entry], [{ ...work, keys: [entry.key] }, chat])
+  expect(relink).not.toHaveBeenCalled()
+  await app.get('#all-apps').setValue(true)
+  await app.get('.relink').trigger('click')
+  await flushPromises()
+  expect(relink).toHaveBeenCalledExactlyOnceWith({ key: entry.key })
+  const panel = app.get('.relink-panel').text()
+  expect(panel).toContain('推荐自动检测商店版')
+  expect(panel).toContain('2 分钟')
+  for (const detail of [entry.path, verified.path, '工作 10808', '保留组合 · Work', '保留 Skydive 入口', '不会启动或重启']) {
+    expect(panel).toContain(detail)
+  }
+  expect(panel).not.toContain('聊天')
+  expect(panel).not.toContain(verified.binding)
+  expect(app.get<HTMLButtonElement>('#start-group').element.disabled).toBe(true)
+  expect(app.find('#start-selected').exists()).toBe(false)
+  expect(change).not.toHaveBeenCalled()
+  const confirm = app.get('#confirm-relink')
+  await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
+  await flushPromises()
+  expect(change).toHaveBeenCalledExactlyOnceWith('apply_relink', { key: entry.key, binding: verified.binding })
+  expect(app.emitted('applied')).toHaveLength(1)
+  expect(app.get<HTMLInputElement>('#all-apps').element.checked).toBe(true)
+  expect(app.find('.relink-panel').exists()).toBe(false)
+  expect(app.text()).toContain('已重新关联')
+  expect(prepare).not.toHaveBeenCalled()
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('discards an earlier match on picker cancellation and uses only the manually verified identity', async () => {
+  const manual = { path: 'D:\\Discord\\app-1.0.9999\\Discord.exe', binding: 'manual' }
+  relink.mockResolvedValueOnce({ ...manual, binding: 'auto' }).mockResolvedValueOnce(null).mockResolvedValueOnce(manual)
+  const app = await open()
+  await app.findAll('.relink')[1].trigger('click')
+  await flushPromises()
+  expect(app.find('#confirm-relink').exists()).toBe(true)
+  await app.get('#pick-relink').trigger('click')
+  await flushPromises()
+  expect(relink).toHaveBeenLastCalledWith({ key: 'b', manual: true })
+  expect(app.find('#confirm-relink').exists()).toBe(false)
+  expect(app.get('.relink-panel').text()).toContain('已取消选择')
+  expect(change).not.toHaveBeenCalled()
+  await app.get('#pick-relink').trigger('click')
+  await flushPromises()
+  expect(app.get('.relink-panel').text()).toContain(manual.path)
+  change.mockResolvedValueOnce(false)
+  await app.get('#confirm-relink').trigger('click')
+  await flushPromises()
+  expect(change).toHaveBeenCalledExactlyOnceWith('apply_relink', { key: 'b', binding: 'manual' })
+  expect(app.find('#confirm-relink').exists()).toBe(false)
+  expect(app.emitted('applied')).toBeUndefined()
+  await app.get('#cancel-relink').trigger('click')
+  expect(app.find('.relink-panel').exists()).toBe(false)
+})
+
+it.each([
+  ['relink_unsupported', '不支持重新关联'], ['relink_incompatible', '不能跳过核验'],
+  ['upgrade_conflict', '重复预设'], ['saved_changed', '重新关联'],
+])('explains %s and requires a fresh successful preview', async (error, hint) => {
+  relink.mockRejectedValueOnce(error)
+  const app = await open([host])
+  await app.get('.relink').trigger('click')
+  await flushPromises()
+  expect(app.get('.relink-panel [role="alert"]').text()).toContain(hint)
+  expect(app.find('#confirm-relink').exists()).toBe(false)
+  await app.get('#detect-relink').trigger('click')
+  await flushPromises()
+  expect(app.find('#confirm-relink').exists()).toBe(true)
+  await app.get('#cancel-relink').trigger('click')
+  expect(change).not.toHaveBeenCalled()
+  expect(prepare).not.toHaveBeenCalled()
+  expect(submit).not.toHaveBeenCalled()
+})
+
+it('drops a late relink preview after hiding and closes a reviewed candidate on settings changes', async () => {
+  let finish!: (result: typeof verified) => void
+  relink.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const app = await open([host])
+  const button = app.get('.relink')
+  await Promise.all([button.trigger('click'), button.trigger('click')])
+  expect(relink).toHaveBeenCalledTimes(1)
+  expect(app.get<HTMLButtonElement>('#pick-relink').element.disabled).toBe(true)
+  await app.setProps({ visible: false })
+  await app.setProps({ visible: true })
+  finish(verified)
+  await flushPromises()
+  expect(app.find('.relink-panel').exists()).toBe(false)
+  expect(app.emitted('busy')).toEqual([[true], [false]])
+  await button.trigger('click')
+  await flushPromises()
+  expect(app.find('#confirm-relink').exists()).toBe(true)
+  await app.setProps({ settings: { ...settings, entries: [{ ...host, port: 10918 }] } })
+  expect(app.find('.relink-panel').exists()).toBe(false)
+  expect(change).not.toHaveBeenCalled()
+})
 
 it('saves a named group from the current selection and validates names and members before saving', async () => {
   const app = await open(settings.entries, [work])
@@ -208,12 +323,12 @@ it.each([null, 10808])('reviews one shared host with port %s before a Codex cold
   submit.mockResolvedValueOnce([{ ...row, status: 'submitted' }])
   const app = await open([{ ...host, port }])
   expect(app.get('.open').text()).toContain('ChatGPT / Codex')
-  expect(app.get('.open').attributes('title')).toBe(host.path)
+  expect(app.get('.open').attributes('title')).toBe('保存时路径 · ' + host.path)
   await app.get('#all-apps').setValue(true)
   await app.get('#start-selected').trigger('click')
   await flushPromises()
   const report = app.get('.report').text()
-  expect(report).toContain(host.path)
+  expect(report).toContain('保存时路径 · ' + host.path)
   expect(report).toContain('ChatGPT / Codex 与 Skydive 共享宿主')
   expect(report).toContain('不会打开 Skydive')
   expect(report).toContain('未验证模型请求')
@@ -228,7 +343,7 @@ it.each([null, 10808])('reviews one shared host with port %s before a Codex cold
 })
 
 it.each([null, 10808])('identifies Skydive in the group preview and receipt for port %s', async port => {
-  const row = { ...ready, key: host.key, adapter: 'codex', skydive: true, pids: [], port }
+  const row = { ...ready, key: host.key, adapter: 'codex', skydive: true, path: verified.path, pids: [], port }
   prepare.mockResolvedValueOnce({ plan: 94, rows: [row] })
   submit.mockResolvedValueOnce([{ ...row, status: 'submitted' }])
   const entry = { ...host, port, skydive: true }
@@ -242,6 +357,9 @@ it.each([null, 10808])('identifies Skydive in the group preview and receipt for 
   expect(submit).not.toHaveBeenCalled()
   const report = app.get('.report').text()
   expect(report).toContain('Skydive 入口')
+  expect(report).toContain(verified.path)
+  expect(report).not.toContain(host.path)
+  expect(app.get<HTMLButtonElement>('.relink').element.disabled).toBe(true)
   expect(report).toContain('--open-skydive')
   expect(report).not.toContain('不会打开 Skydive')
   expect(report.includes('--proxy-server')).toBe(!!port)
@@ -252,6 +370,7 @@ it.each([null, 10808])('identifies Skydive in the group preview and receipt for 
   await app.setProps({ settings: { ...settings, entries: [host] } })
   expect(app.get('.open').text()).toContain('ChatGPT / Codex')
   expect(app.get('.report').text()).toContain('Skydive 入口')
+  expect(app.get('.report').text()).toContain(verified.path)
   expect(app.get('.report').text()).toContain('--open-skydive')
   expect(app.get('.report').text()).toContain('已提交启动')
 })

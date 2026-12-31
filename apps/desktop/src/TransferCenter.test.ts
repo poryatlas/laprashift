@@ -30,7 +30,7 @@ it('previews the preset without writing and confirms with only the reviewed toke
   await flushPromises()
   expect(panel.text()).toContain('保留已保存')
   expect(panel.text()).toContain('Discord · 将添加')
-  expect(panel.text()).toContain(item.path)
+  expect(panel.text()).toContain('保存时路径 · ' + item.path)
   await panel.get('#cancel-transfer').trigger('click')
   expect(change).not.toHaveBeenCalled()
   await panel.get('#preset-preview').trigger('click')

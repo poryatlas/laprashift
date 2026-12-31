@@ -48,6 +48,11 @@ impl Group {
         self.members.keys().copied().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn members(&self) -> &BTreeMap<u32, u64> {
+        &self.members
+    }
+
     fn application(&self) -> RM_UNIQUE_PROCESS {
         let started = self.members[&self.main];
         RM_UNIQUE_PROCESS {

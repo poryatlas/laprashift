@@ -23,7 +23,7 @@ const title = ref<HTMLElement>()
 watch(step, () => title.value?.focus(), { flush: 'post' })
 
 const apps = { discord: 'Discord', t3: 'T3 Code', telegram: 'Telegram Desktop', codex: codexName }
-const states = { found: '已找到', missing: '未找到', updated: '版本不同', ambiguous: '多个位置', unknown: '无法核实' }
+const states = { found: '已找到', missing: '未找到', updated: '安装未通过核验', ambiguous: '多个位置', unknown: '无法核实' }
 type Discovery = Record<keyof typeof apps, keyof typeof states> & { legacy: boolean | null }
 const discovery = ref<Discovery>()
 const failed = ref(false)
@@ -103,7 +103,7 @@ function finish() {
         <ScanSearch aria-hidden="true" />
         <div>
           <strong>应用安装位置</strong>
-          <p>选择应用时再核对版本和可用功能。Skydive 与 ChatGPT / Codex 共用宿主。</p>
+          <p>选择应用时再核对身份和可用功能。Skydive 与 ChatGPT / Codex 共用宿主。</p>
           <ul>
             <li v-for="(label, key) in apps" :key="key">
               {{ label }}<template v-if="discovery"> · {{ states[discovery[key]] }}</template>

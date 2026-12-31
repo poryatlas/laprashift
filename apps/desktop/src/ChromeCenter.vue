@@ -486,7 +486,7 @@ async function submit(command: ChromeCommand) {
         <template v-if="!status.registered && status.listening">本机注册已失效。请先停止接收，再重新注册连接器。</template>
         <template v-else-if="!status.registered">先注册本机连接器，再允许连接。窗口、代理和标签操作需要连接 Chrome 个人资料。</template>
         <template v-else-if="!status.listening">本机连接器已注册。点击「允许连接」后，在 Chrome 扩展中连接个人资料。</template>
-        <template v-else>桌面端已就绪。请在 Chrome 中打开 LapraShift 扩展，填写别名并点击「连接桌面端」。</template>
+        <template v-else>桌面端已就绪。在 Chrome 中打开 LapraShift 扩展，填写别名，按需勾选「管理标签页与分组」，再点击「连接桌面端」。</template>
       </p>
       <ol>
         <li class="line">
@@ -520,7 +520,7 @@ async function submit(command: ChromeCommand) {
         <li class="line">
           <div class="grow">
             <strong>逐份连接个人资料</strong>
-            <p>在每份资料中打开扩展，填写不同的别名，点击「连接桌面端」。按需勾选「管理标签页与分组」，授权后桌面端才会收到标题和主机名。</p>
+            <p>每份资料使用不同的别名。只管理窗口和代理时无需勾选。管理标签页时请在连接前勾选并按提示授权，桌面端才会收到标题和主机名。若面板关闭，请重新打开并核对连接状态。更改选择前请先断开。</p>
           </div>
         </li>
       </ol>

@@ -121,13 +121,16 @@ test("popup asks for optional access only on submit, respects denial and release
   assert.deepEqual(calls.at(-1), { action: "connect", alias: "工作", tabsEnabled: true });
   assert.equal(nodes.status.textContent, "正在连接");
   assert.equal(nodes.alias.disabled, true);
+  assert.equal(nodes.tabs.disabled, true);
   data.state = "connected";
   await poll();
   assert.equal(nodes.status.textContent, "已连接");
+  assert.equal(nodes.tabs.disabled, true);
   form.dispatch("submit");
   await setImmediate();
   assert.deepEqual(calls.at(-1), { action: "disconnect" });
   assert.equal(nodes.alias.disabled, false);
+  assert.equal(nodes.tabs.disabled, false);
   nodes.tabs.checked = false;
   form.dispatch("submit");
   await setImmediate();

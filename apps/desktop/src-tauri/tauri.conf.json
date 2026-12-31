@@ -88,6 +88,8 @@
             "allow-remove-preference",
             "allow-set-resident",
             "allow-select-saved",
+            "allow-preview-relink",
+            "allow-apply-relink",
             "allow-hide-to-tray",
             "allow-exit-launcher",
             "core:event:allow-listen",

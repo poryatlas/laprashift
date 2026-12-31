@@ -61,6 +61,8 @@ fn main() {
         "remove_preference",
         "set_resident",
         "select_saved",
+        "preview_relink",
+        "apply_relink",
         "hide_to_tray",
         "exit_launcher",
     ]);

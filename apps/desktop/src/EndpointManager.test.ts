@@ -68,12 +68,22 @@ it('shows every affected path and confirms the reviewed keys, excluding manual m
   await app.get('#endpoint-port').setValue('10809')
   await app.get('form').trigger('submit')
   expect(change).not.toHaveBeenCalled()
+  expect(app.text()).toContain('保存时路径')
   expect(app.findAll('li').map(li => li.text())).toEqual(entries.slice(0, 2).map(item => item.path))
   expect(app.text()).toContain('Work · 10808 → Work · 10809')
   await app.get('.primary').trigger('click')
   expect(change).toHaveBeenCalledExactlyOnceWith('save_endpoint', {
     previous: endpoint, name: 'Work', port: 10809, affected: ['a', 'b'],
   })
+})
+
+it('shows the chosen shared-host entry on an endpoint even for an updated Codex package', async () => {
+  const path = 'D:/WindowsApps/OpenAI.Codex_27.123.4567.0_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+  const entry = { ...entries[0], path }
+  const app = await panel({ ...settings, entries: [entry] })
+  expect(app.get('.item').text()).toContain('ChatGPT / Codex')
+  await app.setProps({ settings: { ...settings, entries: [{ ...entry, skydive: true }] } })
+  expect(app.get('.item').text()).toContain('Skydive')
 })
 
 it('requires confirmation to remove an unbound endpoint and protects a newer format', async () => {

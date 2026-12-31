@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, shallowReactive, watch } from 'vue'
 import { Activity, Network, Plus } from '@lucide/vue'
 import { parsePort, type Endpoint, type Preferences, type Saved } from './preferences'
-import { explain, time, usePortCheck } from './session'
+import { explain, savedName, time, usePortCheck } from './session'
 const emit = defineEmits<{ diagnose: [item: Endpoint] }>()
 
 const props = defineProps<{
@@ -107,7 +107,7 @@ function result(id: number) {
         <div v-for="item in endpoints" :key="item.id" class="row item">
           <div class="detail">
             <strong>{{ item.name }}</strong> <code>127.0.0.1:{{ item.port }}</code>
-            <p>{{ users(item.id).length ? users(item.id).map(entry => entry.path.split('\\').at(-1)).join('、') : '暂无应用引用' }}</p>
+            <p>{{ users(item.id).length ? users(item.id).map(entry => savedName(entry.path, entry.skydive)).join('、') : '暂无应用引用' }}</p>
             <p role="status" :class="checks.get(item.id)?.status.value">{{ result(item.id) }}</p>
           </div>
           <button type="button" class="probe" :disabled="busy || checks.get(item.id)?.status.value === 'checking'"
@@ -146,7 +146,7 @@ function result(id: number) {
       </form>
       <div v-else-if="previous && view === 'review'">
         <strong>{{ previous.name }} · {{ previous.port }} → {{ name.trim() }} · {{ port }}</strong>
-        <p>{{ affected.length ? '将更新以下 ' + affected.length + ' 个应用的下次启动偏好。' : '暂无应用引用这个入口。' }}不会改变运行中的应用。</p>
+        <p>{{ affected.length ? '将更新 ' + affected.length + ' 个应用的下次启动偏好。下方列出保存时路径。' : '暂无应用引用这个入口。' }}不会改变运行中的应用。</p>
         <ul v-if="affected.length">
           <li v-for="entry in affected" :key="entry.key"><bdi dir="ltr">{{ entry.path }}</bdi></li>
         </ul>

@@ -5,7 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub(crate) mod batch;
@@ -253,6 +253,8 @@ enum Plan {
 
 #[derive(Default)]
 pub(crate) struct Session {
+    watches: batch::Watches,
+    pub(crate) relink: Option<(String, std::path::PathBuf, Instant)>,
     serial: u32,
     selected: Option<(u32, Target)>,
     pub(crate) skydive: bool,
@@ -261,7 +263,16 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn discard_plans(&mut self) {
+        self.watches = batch::Watches::default();
+        self.selected = None;
+        self.plan = None;
+        self.batch = None;
+        self.relink = None;
+    }
+
     pub(crate) fn select(&mut self, target: Target, kind: &str) -> Result<Selection> {
+        self.relink = None;
         let skydive = kind == "skydive";
         if skydive {
             crate::settings::validate_skydive(&target)?;
@@ -270,7 +281,7 @@ impl Session {
         let id = self.serial.checked_add(1).ok_or("stale_plan")?;
         let selection = Selection {
             id,
-            binding: target.binding(),
+            binding: target.preference_key(),
             name: match kind {
                 "skydive" => "Skydive".to_owned(),
                 "demo" => "内置验证程序".to_owned(),
@@ -394,10 +405,23 @@ pub(crate) async fn select_target(
 ) -> Result<Option<Selection>> {
     let owner = window.hwnd().map_err(|_| "invalid_target")?.0 as isize;
     run(state, move |session| {
-        let Some(target) = Target::select(if kind == "skydive" { "codex" } else { &kind }, owner)?
+        if kind == "t3" {
+            if let Ok(entries) = crate::settings::entries(window.app_handle()) {
+                if let Some(target) = crate::settings::upgrade::saved_t3(&entries)? {
+                    return session.select(target, &kind).map(Some);
+                }
+            }
+        }
+        let Some(mut target) =
+            Target::select(if kind == "skydive" { "codex" } else { &kind }, owner)?
         else {
             return Ok(None);
         };
+        if target.capability.supports_proxy() && kind != "demo" {
+            if let Ok(entries) = crate::settings::entries(window.app_handle()) {
+                crate::settings::upgrade::associate(&mut target, &entries)?;
+            }
+        }
         session.select(target, &kind).map(Some)
     })
     .await
@@ -431,7 +455,7 @@ pub(crate) async fn submit_launch(
             let binding = session
                 .selected
                 .as_ref()
-                .and_then(|(_, target)| target.binding());
+                .and_then(|(_, target)| target.preference_key());
             let port = match route {
                 Route::Inherit => None,
                 Route::Http(n) => Some(n.get()),

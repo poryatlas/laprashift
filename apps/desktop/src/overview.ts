@@ -10,6 +10,7 @@ type Action = 'start' | 'restart'
 type Status = 'ready' | 'skipped' | 'failed' | 'submitted' | 'closed' | 'unconfirmed'
 interface Outcome {
   key: string
+  path?: string | null
   error: string | null
   pids: number[]
   adapter: 'inherit' | 'discord' | 't3' | 'codex'
@@ -18,8 +19,9 @@ interface Outcome {
   status: Status
 }
 interface Preview { plan: number, rows: Outcome[] }
+interface RelinkPreview { path: string, binding: string }
 interface Reading { key: string, sample: Sample | null, error: string | null }
-interface Props { settings: Preferences, visible: boolean, saving: boolean }
+interface Props { settings: Preferences, visible: boolean, saving: boolean, change: Change }
 
 export const label: Record<Status, string> = {
   ready: '可执行', skipped: '已跳过', failed: '启动失败', submitted: '已提交启动',
@@ -47,8 +49,13 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
   const plan = ref<number | null>(null)
   const outcomes = shallowRef<Outcome[]>([])
   const issue = ref('')
-  const locked = computed(() => !!work.value || props.saving || !props.visible)
-  const reviewing = computed(() => plan.value !== null)
+  const relinking = ref('')
+  const relinkBusy = ref(false)
+  const candidate = shallowRef<RelinkPreview>()
+  const relinkNotice = ref('')
+  const relinkGroups = computed(() => props.settings.groups?.filter(g => g.keys.includes(relinking.value)).map(g => g.name))
+  const locked = computed(() => !!work.value || relinkBusy.value || props.saving || !props.visible)
+  const reviewing = computed(() => plan.value !== null || !!relinking.value)
   const ready = computed(() => outcomes.value.filter(row => row.status === 'ready').length)
   const rows = computed(() => entries.value.map(entry => ({
     entry,
@@ -130,7 +137,15 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
     outcomes.value = []
     groupName.value = ''
     issue.value = ''
+    relinking.value = ''
+    candidate.value = undefined
+    relinkNotice.value = ''
   }
+  watch(() => props.settings, () => {
+    // The saved route or group list shown during review may have changed.
+    if (relinking.value) clear()
+    else relinkNotice.value = ''
+  }, { flush: 'sync' })
   watch(() => props.visible, visible => {
     if (!visible) {
       live.value = false
@@ -138,6 +153,49 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
     }
   }, { flush: 'sync' })
   onBeforeUnmount(clear)
+
+  async function previewRelink(key: string, manual = false) {
+    if (locked.value || (reviewing.value && relinking.value !== key)) return
+    clear()
+    const current = generation
+    relinking.value = key
+    relinkBusy.value = true
+    notify(true)
+    try {
+      const result = await invoke<RelinkPreview | null>('preview_relink', manual ? { key, manual } : { key })
+      if (current !== generation) return
+      if (result) candidate.value = result
+      else relinkNotice.value = '已取消选择，启动偏好未变。'
+    } catch (error) {
+      if (current === generation) issue.value = explain(error)
+    } finally {
+      relinkBusy.value = false
+      notify(false)
+    }
+  }
+
+  async function applyRelink() {
+    if (locked.value || !relinking.value || !candidate.value) return
+    // Send only the reviewed native identity. Never send an executable path.
+    const key = relinking.value
+    const { binding } = candidate.value
+    candidate.value = undefined
+    relinkBusy.value = true
+    notify(true)
+    try {
+      if (await props.change('apply_relink', { key, binding })) {
+        // The updated preferences trigger a fresh sample through the entries watcher.
+        clear()
+        applied()
+        relinkNotice.value = '已重新关联，原启动偏好和组合已保留。'
+      } else if (relinking.value) {
+        issue.value = '未能重新关联，请检查提示并重新检测。'
+      }
+    } finally {
+      relinkBusy.value = false
+      notify(false)
+    }
+  }
 
   async function prepare(kind: Action, group?: Group) {
     if (locked.value || reviewing.value) return
@@ -196,5 +254,6 @@ export function useOverview(props: Props, notify: (busy: boolean) => void, appli
   return {
     all, rows, running, lastAt, selected, live, seconds, refresh, sampling, sampleError,
     action, groupName, work, locked, reviewing, ready, report, issue, clear, prepare, submit,
+    relinking, relinkBusy, candidate, relinkGroups, relinkNotice, previewRelink, applyRelink,
   }
 }
