@@ -25,6 +25,7 @@ export interface TrafficState {
   port: number
   interval: number
   apps: number
+  unavailableApps?: string[]
   startedAt: number
   at: number
   error: string | null

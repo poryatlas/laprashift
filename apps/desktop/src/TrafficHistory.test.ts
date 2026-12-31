@@ -78,6 +78,17 @@ async function open() {
   return app
 }
 
+it('identifies apps unavailable at recording start without exposing paths or keys', async () => {
+  status.mockResolvedValue({ ...live, apps: 0, routes: [], unavailableApps: [appKey] })
+  const app = await open()
+  const warning = app.get('.traffic [role="alert"]').text()
+  expect(warning).toContain('Client')
+  expect(warning).toContain('重新开始记录')
+  expect(warning).not.toContain('Private')
+  expect(warning).not.toContain(appKey)
+  expect(app.get('.traffic .tag').text()).toBe('记录中')
+})
+
 it('does not sample on launch, binds recording to the reviewed entry and shows current routes without paths', async () => {
   const app = await open()
   expect(app.get('.traffic .tag').text()).toBe('记录未开启')

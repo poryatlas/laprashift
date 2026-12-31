@@ -82,6 +82,7 @@ pub fn perf_traffic(app: &AppHandle) -> impl FnOnce() -> u64 {
         .start(
             config,
             0,
+            vec![],
             move || publish(&app),
             move |meter| sample(meter, &key, start),
         )

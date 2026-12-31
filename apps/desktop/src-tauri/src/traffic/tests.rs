@@ -402,6 +402,37 @@ fn stop_during_commit_keeps_last_view_and_does_not_restart_the_recorder() {
 }
 
 #[test]
+fn ambiguous_installations_are_reported_and_excluded_from_recording() {
+    let saved = |key: char, path: &str| settings::Saved {
+        key: key.to_string().repeat(64),
+        path: path.into(),
+        port: None,
+        endpoint: None,
+        skydive: false,
+    };
+    let host = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+    let entries = [
+        saved('a', r"C:\Example\Client.exe"),
+        saved('b', host),
+        saved('c', host),
+    ];
+    let mut reviewed = config();
+    reviewed.keys = entries.iter().map(|item| item.key.clone()).collect();
+    assert!(matches!(
+        pin_apps(&mut reviewed, &entries[..1]),
+        Err("traffic_changed")
+    ));
+    let (watches, unavailable) = pin_apps(&mut reviewed, &entries).unwrap();
+    assert_eq!(
+        unavailable,
+        [entries[1].key.clone(), entries[2].key.clone()]
+    );
+    assert_eq!(reviewed.keys, [app()]);
+    assert_eq!(watches.len(), 1);
+    assert!(watches.contains_key(&app()));
+}
+
+#[test]
 fn stop_during_sampling_drops_late_result_and_blocks_overlap() {
     let svc = Service::new(Store::memory());
     let (started, wait) = mpsc::channel();
@@ -412,6 +443,7 @@ fn stop_during_sampling_drops_late_result_and_blocks_overlap() {
         .start(
             config(),
             0,
+            vec![],
             move || ended.send(()).unwrap(),
             move |meter| {
                 started.send(()).unwrap();

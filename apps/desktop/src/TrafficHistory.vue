@@ -12,6 +12,10 @@ import TrafficHealth from './TrafficHealth.vue'
 const props = defineProps<{ settings?: Preferences, traffic: TrafficController, visible: boolean }>()
 const state = computed(() => props.traffic.state)
 const entries = computed(() => props.settings?.entries ?? [])
+const unavailable = computed(() => state.value?.unavailableApps?.map(key => {
+  const entry = entries.value.find(item => item.key === key)
+  return entry ? savedName(entry.path, entry.skydive) : '已移除应用'
+}))
 const endpoints = computed(() => props.settings?.endpoints ?? [])
 const include = ref(true)
 const endpoint = ref(0)
@@ -163,6 +167,9 @@ async function clear() {
       </div>
       <p v-if="state.stopping">正在结束本次读取，不再写入新样本。</p>
       <template v-else>
+        <p v-if="unavailable?.length" class="error" role="alert">
+          以下应用在开始时未通过核验，本次不采集其数据：{{ unavailable.join('、') }}。请核对安装和启动偏好，停止后重新开始记录。
+        </p>
         <div class="rates row">
           <div>内核下载<strong>{{ rate(state.coreRate?.down) }}</strong></div>
           <div>内核上传<strong>{{ rate(state.coreRate?.up) }}</strong></div>

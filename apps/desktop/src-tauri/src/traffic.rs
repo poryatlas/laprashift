@@ -14,6 +14,7 @@ use diagnostics::{Health, Tracker};
 use meter::{Bucket, Meter, Observations, Rate, Route};
 use report::{Query, Report};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::Store;
@@ -74,6 +75,7 @@ pub(crate) struct View {
     port: u16,
     interval: u16,
     apps: usize,
+    unavailable_apps: Vec<String>,
     started_at: u64,
     at: u64,
     pub error: Option<&'static str>,
@@ -153,6 +155,7 @@ impl Service {
         &self,
         config: Config,
         revision: u64,
+        unavailable_apps: Vec<String>,
         publish: impl Fn() + Send + 'static,
         sample: impl Fn(&mut Meter) -> (Bucket, Option<&'static str>) + Send + 'static,
     ) -> Result<View> {
@@ -178,6 +181,7 @@ impl Service {
                     s.view.running = false;
                     s.view.stopping = false;
                     s.view.routes.clear();
+                    s.view.unavailable_apps.clear();
                     s.view.health = Health::default();
                     s.tracker = Tracker::default();
                     s.view.core_rate = None;
@@ -200,6 +204,7 @@ impl Service {
             port: config.port,
             interval: config.interval,
             apps: config.keys.len(),
+            unavailable_apps,
             started_at: now(),
             ..View::default()
         };
@@ -402,6 +407,29 @@ fn visible(window: &WebviewWindow) -> Result<()> {
     Ok(())
 }
 
+// A failed check cannot be retried against a different executable mid-session.
+// Track the other apps and let the user know which ones need a fresh start.
+fn pin_apps(
+    config: &mut Config,
+    entries: &[settings::Saved],
+) -> Result<(HashMap<String, settings::Watch>, Vec<String>)> {
+    if entries.iter().map(|item| &item.key).ne(&config.keys) {
+        return Err("traffic_changed");
+    }
+    let mut watches = HashMap::new();
+    let mut unavailable = Vec::new();
+    for item in entries {
+        match item.unambiguous(entries).and_then(|_| item.watch()) {
+            Ok(watch) => {
+                watches.insert(item.key.clone(), watch);
+            }
+            Err(_) => unavailable.push(item.key.clone()),
+        }
+    }
+    config.keys.retain(|key| watches.contains_key(key));
+    Ok((watches, unavailable))
+}
+
 #[tauri::command]
 pub(crate) async fn traffic_start(
     window: WebviewWindow,
@@ -433,19 +461,18 @@ pub(crate) async fn traffic_start(
         let recorder = service.inner().clone();
         // Authorise a specific image once. A release arriving mid-recording
         // cannot acquire an existing monitor's process access or attribution.
-        let mut watches = std::collections::HashMap::new();
-        if !config.keys.is_empty() {
-            let entries = settings::entries(app)?;
-            for item in &entries {
-                if let Ok(watch) = item.unambiguous(&entries).and_then(|_| item.watch()) {
-                    watches.insert(item.key.clone(), watch);
-                }
-            }
-        }
+        let mut config = config;
+        let entries = if config.keys.is_empty() {
+            vec![]
+        } else {
+            settings::entries(app)?
+        };
+        let (watches, unavailable) = pin_apps(&mut config, &entries)?;
         let fixed = config.clone();
         let view = service.start(
             config,
             revision,
+            unavailable,
             move || publish(&main),
             move |meter| {
                 let frame = source::read(fixed.port);
