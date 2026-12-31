@@ -1,7 +1,39 @@
 // One synchronous step per poll. Only our own windowless verifier may run.
-(port, checkRunningCodex) => {
+(port, checkRunningCodex, trayStage) => {
   const root = document.querySelector('#app')
   if (!root) return false
+  if (trayStage) {
+    if (!document.querySelector('#resident:checked') || !document.querySelector('#hide:enabled')) return false
+    const name = document.querySelector('#endpoint-name')
+    const input = document.querySelector('#endpoint-port')
+    if (trayStage === 'draft') {
+      if (!document.querySelector('#endpoint-page[aria-pressed="true"]')) {
+        document.querySelector('#endpoint-page:enabled')?.click()
+        return false
+      }
+      if (!name || !input) {
+        document.querySelector('#add-endpoint:enabled')?.click()
+        return false
+      }
+      name.value = '托盘草稿'
+      input.value = '31234'
+      for (const field of [name, input]) field.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    if (trayStage === 'repair') {
+      if (input?.value !== '0' || !document.querySelector('.endpoints .primary:disabled')) return false
+      input.value = '31234'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      return true
+    }
+    if (name?.value !== '托盘草稿' || input?.value !== '31234' || !document.querySelector('.endpoints .primary:enabled')) return false
+    if (trayStage === 'edit') {
+      if (input.disabled || input.readOnly) return false
+      input.value = '0'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    return trayStage !== 'result' ||
+      !!document.querySelector('.settings-error')?.textContent.includes('快捷启动已提交 0 项，1 项需检查')
+  }
   // Opt-in read-only check of an existing host. This branch can only select
   // and save an in-memory preference. It never clicks a launch control.
   if (root.dataset.codex) {

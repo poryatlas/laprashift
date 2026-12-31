@@ -15,6 +15,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--perf") {
         return run_perf();
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--tray-roundtrip") {
+        return run_tray();
+    }
     let started = Instant::now();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -52,6 +56,90 @@ fn main() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+// Bound the whole run, including WebView creation and blocked UI callbacks.
+// Only the worker's own Child handle can be terminated, never a PID lookup.
+#[cfg(windows)]
+fn wait_tray_worker(mut worker: std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let error = loop {
+        match worker.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                break std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "tray smoke worker exceeded 90 seconds",
+                )
+            }
+            Err(error) => break error,
+        }
+    };
+    worker.kill()?;
+    worker.wait()?;
+    Err(error)
+}
+
+// The parent owns a fresh profile and waits for all WebView and SQLite handles
+// in the fixture process to close before cleaning it up.
+#[cfg(windows)]
+fn run_tray() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    if std::env::args().nth(2).as_deref() != Some("--worker") {
+        let root = std::env::temp_dir();
+        let profile = root.join(format!("LapraShift-tray-{}", std::process::id()));
+        std::fs::create_dir(&profile).expect("expected a new, isolated profile");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--tray-roundtrip", "--worker"])
+            .env("WEBVIEW2_USER_DATA_FOLDER", &profile)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .and_then(wait_tray_worker);
+        assert_eq!(
+            profile.canonicalize().unwrap().parent(),
+            Some(root.canonicalize().unwrap().as_path())
+        );
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&profile).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!profile.exists(), "could not remove isolated profile");
+        assert!(status.unwrap().success(), "tray smoke failed");
+        return;
+    }
+
+    let profile = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").unwrap();
+    assert!(std::fs::read_dir(profile).unwrap().next().is_none());
+    let app = laprashift::build_tray_smoke().expect("could not build tray fixture");
+    let (done, result) = mpsc::channel();
+    let code = app.run_return(move |app, event| {
+        if let RunEvent::Ready = event {
+            let window = app.get_webview_window("main").unwrap();
+            let done = done.clone();
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    laprashift::exercise_tray(&window, |stage| {
+                        let script =
+                            format!("({})(0, false, '{stage}')", include_str!("native_smoke.js"));
+                        assert!(
+                            wait_ready(&window, &script, Instant::now()),
+                            "tray stage: {stage}"
+                        );
+                    });
+                }));
+                let _ = done.send(outcome.is_ok());
+                window.app_handle().exit(i32::from(outcome.is_err()));
+            });
+        }
+    });
+    assert_eq!(result.try_recv(), Ok(true), "tray checks did not complete");
+    assert_eq!(code, 0);
 }
 
 fn exercise_window(window: &WebviewWindow, port: u16, started: Instant) -> bool {

@@ -224,6 +224,22 @@ pub(super) fn check_menu(app: &AppHandle) -> tauri::Result<bool> {
     Ok(true)
 }
 
+// Resolve the actual native menu item's id. Never take a path or menu command
+// from the test driver, and fail closed if the menu isn't exactly our fixture.
+#[cfg(feature = "native-smoke")]
+pub(super) fn smoke_id(app: &AppHandle, expected: &Saved) -> Option<String> {
+    let quick = app.state::<Shortcuts>();
+    let items = quick.menu.items().ok()?;
+    let [tauri::menu::MenuItemKind::MenuItem(item)] = items.as_slice() else {
+        return None;
+    };
+    let id = item.id().as_ref();
+    let state = quick.state.lock().ok()?;
+    let request = state.actions.get(id)?;
+    (request.group.is_none() && request.entries == std::slice::from_ref(expected))
+        .then(|| id.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,7 @@
 use crate::{quality, traffic};
 mod shortcuts;
+#[cfg(feature = "native-smoke")]
+pub(crate) mod smoke;
 mod suspend;
 pub(crate) use shortcuts::refresh_shortcuts;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -154,13 +156,26 @@ fn publish_visibility(window: &WebviewWindow) {
     }
 }
 
-fn restore(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(MAIN) {
-        let _ = window.show();
+fn set_shown(window: &WebviewWindow, shown: bool) -> tauri::Result<()> {
+    #[cfg(feature = "native-smoke")]
+    if window.try_state::<smoke::Fixture>().is_some() {
+        return smoke::set_shown(window, shown);
+    }
+    if shown {
+        let result = window.show();
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }
         let _ = window.set_focus();
+        result
+    } else {
+        window.hide()
+    }
+}
+
+fn restore(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        let _ = set_shown(&window, true);
         publish_visibility(&window);
     }
 }
@@ -178,7 +193,7 @@ pub(crate) fn hide_to_tray(app: AppHandle) -> Result<(), &'static str> {
         .set_tooltip(Some(tooltip(&app)))
         .map_err(|_| UNAVAILABLE)?;
     let window = app.get_webview_window(MAIN).ok_or(UNAVAILABLE)?;
-    window.hide().map_err(|_| UNAVAILABLE)?;
+    set_shown(&window, false).map_err(|_| UNAVAILABLE)?;
     publish_visibility(&window);
     Ok(())
 }
@@ -201,6 +216,10 @@ fn confirm_exit(app: &AppHandle) -> bool {
 }
 
 pub(crate) fn confirm(window: &WebviewWindow, title: &str, message: &str) -> bool {
+    #[cfg(feature = "native-smoke")]
+    if window.try_state::<smoke::Fixture>().is_some() {
+        return false;
+    }
     let Ok(hwnd) = window.hwnd() else {
         return false;
     };
@@ -293,6 +312,25 @@ pub(crate) fn quality_changed(app: &AppHandle, view: &quality::View) {
     }
 }
 
+fn handle_menu(app: &AppHandle, id: &str) {
+    match id {
+        "show" => restore(app),
+        "diagnosis" => {
+            restore(app);
+            let _ = app.emit_to(MAIN, "open-diagnosis", ());
+        }
+        "stop_quality" => quality::stop_from_tray(app),
+        "traffic" => {
+            restore(app);
+            let _ = app.emit_to(MAIN, "open-traffic", ());
+        }
+        "stop_traffic" => traffic::stop_from_tray(app),
+        "quit" => exit_launcher(app.clone()),
+        key if key.starts_with("quick-") => shortcuts::click(app, key),
+        _ => {}
+    }
+}
+
 fn install(app: &AppHandle) -> tauri::Result<()> {
     let Some(icon) = app.default_window_icon() else {
         return Ok(());
@@ -327,22 +365,7 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
         .icon(icon.clone())
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => restore(app),
-            "diagnosis" => {
-                restore(app);
-                let _ = app.emit_to(MAIN, "open-diagnosis", ());
-            }
-            "stop_quality" => quality::stop_from_tray(app),
-            "traffic" => {
-                restore(app);
-                let _ = app.emit_to(MAIN, "open-traffic", ());
-            }
-            "stop_traffic" => traffic::stop_from_tray(app),
-            "quit" => exit_launcher(app.clone()),
-            key if key.starts_with("quick-") => shortcuts::click(app, key),
-            _ => {}
-        })
+        .on_menu_event(|app, event| handle_menu(app, event.id().as_ref()))
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -360,13 +383,13 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
     tray.set_tooltip(Some("LapraShift"))
 }
 
-pub(crate) fn setup(app: &mut tauri::App) -> tauri::Result<()> {
+pub(crate) fn setup(app: &mut tauri::App, primary: bool) -> tauri::Result<()> {
     let window = app
         .get_webview_window(MAIN)
         .ok_or(tauri::Error::WindowNotFound)?;
-    app.manage(Visibility(AtomicBool::new(true)));
+    app.manage(Visibility(AtomicBool::new(primary)));
     let app = app.handle().clone();
-    if listen_for_activation(&app).is_err() || install(&app).is_err() {
+    if (primary && listen_for_activation(&app).is_err()) || install(&app).is_err() {
         let _ = app.remove_tray_by_id(TRAY);
     }
     let main = window.clone();

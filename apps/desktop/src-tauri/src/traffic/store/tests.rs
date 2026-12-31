@@ -130,21 +130,42 @@ fn expiry_and_clear_remove_both_tables_but_fresh_reports_need_no_writes() {
 }
 
 #[test]
-fn failed_extra_write_rolls_back_the_updated_minute_and_draft() {
-    let mut store = Store::memory();
+fn full_database_rolls_back_the_updated_minute_and_draft_before_retry() {
+    let file = std::env::temp_dir().join(format!(
+        "laprashift-traffic-full-{}-{}.sqlite3",
+        std::process::id(),
+        crate::traffic::now()
+    ));
+    assert!(!file.exists());
+    let mut store = Store::new(Some(file.clone()));
     let mut draft = None;
     store.save(&mut draft, &minute(AT)).unwrap();
+    // Require an extra page after the minute was updated. SQLite clamps
+    // max_page_count to the current size and returns SQLITE_FULL on growth.
     connection(&store)
         .execute_batch(
-            "CREATE TRIGGER reject_extra BEFORE INSERT ON minute_diagnostics
-         BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            "CREATE TABLE pressure(data BLOB);
+             CREATE TRIGGER fill_disk AFTER INSERT ON minute_diagnostics
+             BEGIN INSERT INTO pressure VALUES(zeroblob(131072)); END;
+             PRAGMA max_page_count=1;",
         )
         .unwrap();
     assert_eq!(store.save(&mut draft, &minute(AT + 5000)), Err(HISTORY));
-    assert_eq!(draft.unwrap().1.last, AT);
+    assert_eq!(draft.as_ref().unwrap().1.last, AT);
     let report = store.read(AT + 5000, query()).unwrap();
     assert_eq!((report.last, report.count), (Some(AT), 1));
     assert!(report.event_overflow);
+    connection(&store)
+        .execute("DROP TRIGGER fill_disk", [])
+        .unwrap();
+    store.save(&mut draft, &minute(AT + 5000)).unwrap();
+    drop(store);
+    let mut reopened = Store::new(Some(file.clone()));
+    let report = reopened.read(AT + 5000, query()).unwrap();
+    assert_eq!((report.last, report.count), (Some(AT + 5000), 2));
+    assert_eq!(counts(&reopened), (1, 1));
+    drop(reopened);
+    std::fs::remove_file(file).unwrap();
 }
 
 #[test]

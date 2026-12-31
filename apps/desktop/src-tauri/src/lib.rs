@@ -31,6 +31,8 @@ mod tray;
 mod windows_snapshot;
 
 use lapra_core::Route;
+#[cfg(all(windows, feature = "native-smoke"))]
+use tauri::Manager;
 
 #[tauri::command]
 fn preview_chromium(port: Option<u16>) -> Result<Vec<String>, &'static str> {
@@ -69,10 +71,30 @@ pub fn run() {
 /// Hide the window before creating it. The smoke test never requests focus.
 #[cfg(feature = "native-smoke")]
 pub fn build_hidden() -> tauri::Result<tauri::App> {
+    build_fixture(false)
+}
+
+#[cfg(all(windows, feature = "native-smoke"))]
+pub fn build_tray_smoke() -> tauri::Result<tauri::App> {
+    let app = build_fixture(true)?;
+    // setup runs at Ready, after build and before the WebView reads settings.
+    app.manage(tray::smoke::Fixture);
+    Ok(app)
+}
+
+#[cfg(feature = "native-smoke")]
+fn build_fixture(tray: bool) -> tauri::Result<tauri::App> {
     let mut context = tauri::generate_context!();
     for window in &mut context.config_mut().app.windows {
         window.visible = false;
         window.focus = false;
+        if tray {
+            window.title = "LapraShift · native smoke".into();
+            window.focusable = false;
+            window.skip_taskbar = true;
+            window.x = Some(-20000.0);
+            window.y = Some(-20000.0);
+        }
     }
     build_with_context(context, true)
 }
@@ -81,7 +103,7 @@ pub fn build_hidden() -> tauri::Result<tauri::App> {
 pub use {
     quality::perf_quality,
     traffic::perf_traffic,
-    tray::{perf_resume, perf_tray},
+    tray::{perf_resume, perf_tray, smoke::exercise_tray},
 };
 
 fn build_with_context(
@@ -99,7 +121,11 @@ fn build_with_context(
             journal::install(app, _hidden_test);
             traffic::install(app, _hidden_test);
             if !_hidden_test {
-                tray::setup(app)?;
+                tray::setup(app, true)?;
+            }
+            #[cfg(feature = "native-smoke")]
+            if _hidden_test && app.try_state::<tray::smoke::Fixture>().is_some() {
+                tray::setup(app, false)?;
             }
             Ok(())
         })

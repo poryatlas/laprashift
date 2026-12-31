@@ -7,7 +7,7 @@ mod report;
 mod source;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::{launch, settings, tray};
 use diagnostics::{Health, Tracker};

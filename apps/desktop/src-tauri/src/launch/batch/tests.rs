@@ -3,6 +3,8 @@ use std::os::windows::process::CommandExt;
 use std::{env, fs, process::Command, thread};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+mod acceptance;
+
 fn entry(path: &Path) -> Saved {
     let target = Target::file(path).unwrap();
     Saved {

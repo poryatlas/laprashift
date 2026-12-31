@@ -174,6 +174,85 @@ fn point(at: u64) -> Probe {
 }
 
 #[test]
+fn interrupted_writes_recover_both_histories_and_clear_independently() {
+    use crate::traffic::tests::recovery;
+    use rusqlite::Connection;
+    use std::process::Command;
+
+    const CHILD: &str = "LAPRASHIFT_TEST_INTERRUPTED_HISTORY";
+    const MIDNIGHT: u64 = (AT / 86_400_000 + 1) * 86_400_000;
+    const TRAFFIC: &str = "traffic-v1.sqlite3";
+    const QUALITY: &str = "quality-v1.sqlite3";
+    if let Some(folder) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(folder);
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let j = Journal::new(Some(root.clone()));
+        j.record(&point(MIDNIGHT - 30_000)).unwrap();
+        let mut missing = point(MIDNIGHT);
+        missing.ms = None;
+        missing.failure = Some(Failure::Missing);
+        j.record(&missing).unwrap();
+        j.record(&point(MIDNIGHT + 30_000)).unwrap();
+        j.launch(None, None, false, false, "submitted", None);
+        recovery::record(&root.join(TRAFFIC), MIDNIGHT);
+
+        // Flush dirty pages, then skip destructors. Reopening must recover
+        // both rollback journals, not just read a cleanly closed database.
+        let quality = Connection::open(root.join(QUALITY)).unwrap();
+        let traffic = Connection::open(root.join(TRAFFIC)).unwrap();
+        quality.execute_batch("BEGIN; DELETE FROM probes;").unwrap();
+        traffic
+            .execute_batch("BEGIN; DELETE FROM minutes;")
+            .unwrap();
+        quality.cache_flush().unwrap();
+        traffic.cache_flush().unwrap();
+        std::process::exit(73);
+    }
+
+    let dir = Scratch::new();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "journal::tests::interrupted_writes_recover_both_histories_and_clear_independently",
+            "--nocapture",
+        ])
+        .env(CHILD, &dir.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    for file in [QUALITY, TRAFFIC] {
+        assert!(dir.0.join(format!("{file}-journal")).is_file());
+    }
+    let j = Journal::new(Some(dir.0.clone()));
+    let mut s = j.lock().unwrap();
+    assert!(s.launches.is_empty());
+    let (rows, cut) = s.archive.read(0, MIDNIGHT + 30_000).unwrap();
+    assert!(!cut);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].failure, Some(Failure::Missing));
+    let week = 7 * 86_400_000;
+    let (rows, _) = s.archive.read(0, MIDNIGHT + week).unwrap();
+    assert_eq!((rows.len(), rows[0].at), (2, MIDNIGHT));
+    let (rows, _) = s.archive.read(0, MIDNIGHT + week + 1).unwrap();
+    assert_eq!((rows.len(), rows[0].at), (1, MIDNIGHT + 30_000));
+    let token = s.preview(0, "已导出报告".into()).unwrap();
+    drop(s);
+    let report = j.export(token).unwrap();
+    j.lock().unwrap().clear(0).unwrap();
+    j.record(&point(MIDNIGHT + week + 1)).unwrap();
+    recovery::verify_and_clear(&dir.0.join(TRAFFIC), MIDNIGHT);
+    let (rows, _) = j
+        .lock()
+        .unwrap()
+        .archive
+        .read(0, MIDNIGHT + week + 1)
+        .unwrap();
+    assert_eq!((rows.len(), rows[0].at), (1, MIDNIGHT + week + 1));
+    assert_eq!(std::fs::read_to_string(report).unwrap(), "已导出报告");
+}
+
+#[test]
 fn reading_does_not_create_a_database_and_only_archived_probes_survive_reopen() {
     let dir = Scratch::new();
     let new = || Journal::new(Some(dir.0.clone()));
@@ -199,6 +278,35 @@ fn reading_does_not_create_a_database_and_only_archived_probes_survive_reopen() 
     assert_eq!(s.archive.read(0, AT + 200).unwrap().0.len(), 1);
     s.clear(0).unwrap();
     assert!(s.archive.read(0, AT + 200).unwrap().0.is_empty());
+}
+
+#[test]
+fn failed_quality_commit_preserves_expiring_rows_and_allows_retry() {
+    let dir = Scratch::new();
+    let j = Journal::new(Some(dir.0.clone()));
+    j.record(&point(AT)).unwrap();
+    // A competing reader permits the purge and insert, but blocks COMMIT.
+    let reader = rusqlite::Connection::open(dir.0.join("quality-v1.sqlite3")).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM probes;")
+        .unwrap();
+    let after_week = AT + 7 * 86_400_000 + 1;
+    assert_eq!(j.record(&point(after_week)), Err(STORAGE));
+    reader.execute_batch("ROLLBACK;").unwrap();
+    let mut s = j.lock().unwrap();
+    assert_eq!(s.revision, 1);
+    assert_eq!(s.archive.read(0, AT).unwrap().0.len(), 1);
+    drop(s);
+    j.record(&point(after_week)).unwrap();
+    drop(j);
+    let reopened = Journal::new(Some(dir.0.clone()));
+    let (rows, _) = reopened
+        .lock()
+        .unwrap()
+        .archive
+        .read(0, after_week)
+        .unwrap();
+    assert_eq!((rows.len(), rows[0].at), (1, after_week));
 }
 
 #[test]

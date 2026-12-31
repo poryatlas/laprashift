@@ -4,6 +4,12 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
 };
 
+// The live acceptance test must recognise its own child, even if another
+// instance of the same build appears during the observation period.
+thread_local! {
+    pub(super) static DESKTOP_CHILD: std::cell::Cell<Option<std::process::Child>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn background_options(command: &mut Command) {
     command
         .args(["--start-inactive", "--start-minimized"])

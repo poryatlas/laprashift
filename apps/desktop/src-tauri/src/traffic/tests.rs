@@ -6,6 +6,7 @@ use super::{
 use crate::windows_snapshot::Sample;
 use std::sync::mpsc;
 mod alerts;
+pub(crate) mod recovery;
 
 const START: u64 = 1_800_000_000_000;
 const PORT: u16 = 10808;

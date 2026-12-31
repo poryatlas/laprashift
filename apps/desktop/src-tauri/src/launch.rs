@@ -182,6 +182,13 @@ impl Report {
         }
         // A launcher may hand off to a different process or exit immediately.
         // A snapshot is independent evidence, not a second launch attempt.
+        #[cfg(test)]
+        if matches!(
+            target.capability,
+            Capability::T3Code | Capability::DiscordStable
+        ) {
+            tests::DESKTOP_CHILD.set(Some(child));
+        }
         self.snapshot = Some(target.observe()?);
         Ok(())
     }
