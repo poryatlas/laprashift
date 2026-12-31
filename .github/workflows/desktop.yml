@@ -41,7 +41,7 @@ jobs:
           cargo -V
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Test routing logic
+      - name: Test routing and credential lifecycle
         run: cargo test --locked -p lapra-core
       - name: Install frontend dependencies
         working-directory: apps/desktop
@@ -49,6 +49,18 @@ jobs:
       - name: Test the Vue interface
         working-directory: apps/desktop
         run: npm test
+      - name: Test Chrome extension with simulated browser APIs
+        run: node --test apps/chrome-tests/extension.test.mjs apps/chrome-tests/popup.test.mjs apps/chrome-tests/recovery.test.mjs
+      - name: Check Chrome fixture log redaction with synthetic inputs
+        run: node --test tools/chrome-schedule-flow/diagnostics.test.mjs tools/chrome-ai-flow.test.mjs
+      - name: Validate monitor continuity checks with synthetic samples
+        run: node --test tools/check-monitor-soak.test.mjs
+      - name: Test Windows icon checks with synthetic packages
+        run: node --test tools/check-windows-icons.test.mjs
+      - name: Rehearse Windows upgrade and rollback with synthetic packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/test-windows-preview-switch.ps1
       - name: Build the frontend and native debug binary
         working-directory: apps/desktop
         run: npm run tauri -- build --debug --no-bundle --ci -- --locked
