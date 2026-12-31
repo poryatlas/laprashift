@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
@@ -50,7 +50,11 @@ test("Chrome versions increase from previews through RCs, stable and the next pa
 test("manifest key, registered native origin and permission boundaries agree", async () => {
   const manifest = await json("../chrome-extension/manifest.json");
   const desktop = await json("../desktop/package.json");
-  const digest = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex");
+  const encoded = Buffer.from(manifest.key, "base64");
+  const publicKey = createPublicKey({ key: encoded, format: "der", type: "spki" });
+  assert.ok(publicKey.export({ format: "der", type: "spki" }).equals(encoded),
+    "The extension ID must use only the DER-encoded public key");
+  const digest = createHash("sha256").update(encoded).digest("hex");
   const id = digest.slice(0, 32).replace(/./g, h => String.fromCharCode(97 + parseInt(h, 16)));
   assert.deepEqual(registration.allowed_origins, ["chrome-extension://" + id + "/"]);
   assert.equal(manifest.manifest_version, 3);

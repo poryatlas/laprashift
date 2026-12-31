@@ -22,10 +22,18 @@ Desktop.ini
 *.pfx
 *.p12
 *.key
+*.pem
+*.jks
+*.keystore
+*.crx
 *.mobileprovision
 
 # Local diagnostics, settings snapshots and portable builds
 preferences*.json
+ai-service-v*.json
+ai-library-v*.json
+ai-efforts-v*.json
+*.jsonl
 *.sqlite*
 *.db
 *.db-wal
@@ -34,6 +42,7 @@ preferences*.json
 *.dmp
 *.pcap
 *.pcapng
-/Reports/
+Reports/
+LapraShift-[0-9]*-*.txt
 /LapraShift-*-windows-x64/
 /LapraShift-*.zip

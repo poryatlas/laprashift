@@ -32,6 +32,13 @@ cargo test --locked -p lapra-core
 cargo clippy --locked -p lapra-core --all-targets -- -D warnings
 ```
 
+From the repository root, check the extension and the acceptance tools with synthetic inputs. These tests do not launch a browser or contact a model.
+
+```sh
+node --test apps/chrome-tests/extension.test.mjs apps/chrome-tests/popup.test.mjs apps/chrome-tests/recovery.test.mjs
+node --test tools/chrome-ai-flow.test.mjs tools/chrome-schedule-flow/diagnostics.test.mjs tools/check-monitor-soak.test.mjs tools/check-windows-icons.test.mjs
+```
+
 For the desktop app, run the following from the repository root.
 
 ```sh
@@ -72,7 +79,8 @@ The [desktop workflow](.github/workflows/desktop.yml) runs the automated checks 
 3. For UI changes, test keyboard navigation, narrow windows, both color schemes, invalid input, and switching modes during a check. Include a screenshot and identify any mocked data.
 4. Update both READMEs for changes to public behavior. Commit the corresponding lockfile for dependency changes. Keep unrelated upgrades separate.
 5. Report which checks ran and which still need another machine. Remove usernames, entire command lines, proxy URLs, and tokens from examples and screenshots.
-6. For a milestone, update the [shareable progress summary](docs/progress.md) with the version, user-visible changes, evidence, limits and next checks. Keep detailed reproduction steps in a separate [review note](docs/reviews/0.3.0-preview.5.md) using synthetic data. Exclude local paths, machine and process identifiers, network settings, private content, raw logs and backups from the summary.
+6. Inspect every outgoing commit with `git log --oneline origin/main..HEAD` and `git diff --stat origin/main...HEAD`. Check author addresses as well as file contents. Keep browser profiles, model settings, private signing material, raw reports and local builds out of commits. A scanner may flag the Chrome manifest’s `key`. The [extension tests](apps/chrome-tests/extension.test.mjs) verify its public-key encoding and the resulting extension ID against the desktop registration. Keep the signing key private.
+7. For a milestone, update the [shareable progress summary](docs/progress.md) with the version, user-visible changes, evidence, limits and next checks. Keep detailed reproduction steps in a separate [review note](docs/reviews/README.md) using synthetic data. Exclude local paths, machine and process identifiers, network settings, private content, raw logs and backups from the summary.
 
 [Dependabot](.github/dependabot.yml) checks Cargo, npm and GitHub Actions weekly. Keep the Tauri API and Rust crate on compatible versions. When updating Vue Test Utils, recheck the scoped `js-beautify` override that replaces its deprecated `glob` dependency. Review [third-party notices](docs/credits.md) before shipping any binaries.
 
