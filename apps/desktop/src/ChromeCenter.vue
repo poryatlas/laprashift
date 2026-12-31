@@ -6,6 +6,7 @@ import {
 import ChromeMemory from './ChromeMemory.vue'
 import ChromeOrganizer from './ChromeOrganizer.vue'
 import ChromeRecords from './ChromeRecords.vue'
+import AiTabs from './AiTabs.vue'
 import {
   completed, groupable, proxyName, tabState, useChrome, validGroup,
   type ChromeAction, type ChromeCommand, type ChromeTab, type ChromeWindow, type OrganizerCommand, type Profile,
@@ -15,7 +16,7 @@ import { canProtect, entryKinds, entryResults, recentHistory, recordTime, ruleLi
 import { parsePort, type Endpoint } from './preferences'
 
 const props = defineProps<{ visible: boolean, endpoints: Endpoint[] }>()
-const emit = defineEmits<{ busy: [value: boolean] }>()
+const emit = defineEmits<{ busy: [value: boolean], ai: [] }>()
 const { status, busy, readError, error, notice, run } = useChrome(() => props.visible, value => emit('busy', value))
 
 const sections = [
@@ -51,8 +52,9 @@ const tabScope = computed(() => authorized.value.map(item => item.session).sort(
 const allTabs = computed(() => authorized.value.length
   ? authorized.value.flatMap(item => item.windows.flatMap(win => win.tabs)) : undefined)
 
+const windowNames = computed(() => new Map(profile.value?.windows.map((win, index) => [win.id, '窗口 ' + (index + 1)])))
 function windowName(win: ChromeWindow) {
-  return '窗口 ' + (profile.value!.windows.indexOf(win) + 1)
+  return windowNames.value.get(win.id)
 }
 function windowTitle(win: ChromeWindow) {
   return profile.value?.tabsEnabled ? win.tabs.find(tab => tab.active)?.title || '' : ''
@@ -110,22 +112,31 @@ function previewProxy() {
 const search = ref('')
 const filter = ref('all')
 const organizing = ref(false)
+const smart = ref(false)
 const selected = ref<number[]>([])
+const selectedIds = computed(() => new Set(selected.value))
 const expanded = ref<number>()
 const moveTo = ref<number>()
 const groupName = ref('')
 const matches = computed(() => {
-  const terms = search.value.normalize('NFKC').trim().toLowerCase().split(/\s+/)
+  const query = search.value.normalize('NFKC').trim().toLowerCase()
+  if (!query && filter.value === 'all') return current.value?.tabs ?? []
+  const terms = query.split(/\s+/)
   return current.value?.tabs.filter(tab => {
     if (filter.value === 'eligible' && !groupable(tab)) return false
     if (filter.value === 'grouped' && !tab.grouped) return false
     if (filter.value === 'discarded' && !tab.discarded) return false
     if (filter.value === 'protected' && !tab.protection) return false
+    if (!query) return true
     const text = (tab.title + ' ' + tab.host).normalize('NFKC').toLowerCase()
     return terms.every(term => text.includes(term))
   }) ?? []
 })
 const eligible = computed(() => matches.value.filter(groupable))
+const pageSize = 50
+const tabPage = ref(0)
+const pageCount = computed(() => Math.ceil(matches.value.length / pageSize))
+const displayedTabs = computed(() => matches.value.slice(tabPage.value * pageSize, (tabPage.value + 1) * pageSize))
 const destinations = computed(() => profile.value?.windows.filter(win => win.id !== windowId.value) ?? [])
 function expand(id: number) {
   expanded.value = expanded.value === id ? undefined : id
@@ -137,13 +148,25 @@ function previewMove(tabId: number) {
   review({ kind: 'moveTab', windowId: current.value.id, tabIds: [tabId], targetWindowId: target.id },
     '确认移动', '移到同资料的' + windowName(target) + '？')
 }
-function group() {
-  const tabs = eligible.value.filter(tab => selected.value.includes(tab.id))
-  if (!current.value || tabs.length < 2 || tabs.length > 50 || tabs.length !== selected.value.length) return
-  const host = tabs[0].host
-  groupName.value = tabs.every(tab => tab.host === host) && validGroup(host) ? host : ''
+function reviewGroup(tabs: ChromeTab[], name: string) {
+  if (!current.value || !profile.value?.tabsEnabled || !props.visible || busy.value || pending.value) return
+  groupName.value = name
   review({ kind: 'groupTabs', windowId: current.value.id, tabIds: tabs.map(tab => tab.id), name: '' },
     '确认分组', '给 ' + tabs.length + ' 个标签新建分组')
+}
+function group() {
+  const tabs = eligible.value.filter(tab => selectedIds.value.has(tab.id))
+  if (tabs.length < 2 || tabs.length > 50 || tabs.length !== selected.value.length) return
+  const host = tabs[0].host
+  reviewGroup(tabs, tabs.every(tab => tab.host === host) && validGroup(host) ? host : '')
+}
+
+function reviewAiGroup(name: string, tabIds: number[]) {
+  if (!smart.value || tabIds.length < 2 || tabIds.length > 30 || !validGroup(name)) return
+  const ids = new Set(tabIds)
+  const tabs = eligible.value.filter(tab => !tab.active && ids.has(tab.id))
+  if (tabs.length !== tabIds.length) return
+  reviewGroup(tabs, name)
 }
 
 function previewProtection(tab: ChromeTab, scope: ProtectionRule['scope']) {
@@ -195,8 +218,13 @@ const pendingEntry = computed(() => {
 })
 const pendingTabs = computed(() => {
   const action = pending.value?.action
-  if (action && 'tabIds' in action) return current.value?.tabs.filter(tab => action.tabIds.includes(tab.id)) ?? []
-  return []
+  if (!action || !('tabIds' in action)) return []
+  const ids = new Set(action.tabIds)
+  const rows: { tab: ChromeTab, position: number }[] = []
+  current.value?.tabs.forEach((tab, index) => {
+    if (ids.has(tab.id)) rows.push({ tab, position: index + 1 })
+  })
+  return rows
 })
 const keeper = computed(() => {
   const action = pending.value?.action
@@ -216,15 +244,20 @@ function cancelReview(restore = true) {
 onBeforeUnmount(() => window.clearTimeout(expiry))
 
 function resetSelection() {
+  smart.value = false
   selected.value = []
   expanded.value = moveTo.value = undefined
   cancelReview(false)
 }
-watch([search, filter, organizing], resetSelection)
+watch([search, filter, organizing], () => {
+  tabPage.value = 0
+  resetSelection()
+}, { flush: 'sync' })
 watch([page, session, windowId, () => profile.value?.revision], ([view, id, win], [oldView, oldId, oldWin]) => {
   const sameScope = view === oldView && id === oldId && win === oldWin
-  const invalidated = !!pending.value || selected.value.length > 0 || organizing.value
+  const invalidated = !!pending.value || selected.value.length > 0 || organizing.value || smart.value
   organizing.value = false
+  tabPage.value = 0
   resetSelection()
   if (!sameScope || !canSwitch.value || (mode.value === 'release' && profile.value?.proxy.control !== 'ours')) {
     editing.value = false
@@ -241,6 +274,7 @@ watch([page, session, windowId, () => profile.value?.revision], ([view, id, win]
 
 function review(command: ChromeCommand, button: string, summary: string, deadline = Infinity) {
   if (busy.value || !profile.value || pending.value) return
+  smart.value = false
   const { session, revision } = profile.value
   const now = Date.now()
   const until = Math.min(now + 60_000, deadline)
@@ -313,7 +347,7 @@ async function submit(command: ChromeCommand) {
 
     <ChromeMemory v-if="page === 'memory'" :visible="visible && page === 'memory'"
       :window-count="allWindows.length" :tab-scope="tabScope" :tab-count="allTabs?.length ?? -1"
-      :discarded-count="allTabs?.filter(tab => tab.discarded).length ?? -1" />
+      :discarded-count="allTabs?.filter(tab => tab.discarded).length ?? -1" @ai="emit('ai')" />
     <p v-else-if="!status && !readError" role="status">{{ visible ? '正在检查本机连接…' : '窗口已收起' }}</p>
     <section v-else-if="status && showGuide" class="card guide">
       <div class="line">
@@ -429,8 +463,8 @@ async function submit(command: ChromeCommand) {
               <strong>以下页面将被关闭</strong>
             </template>
             <ul>
-              <li v-for="tab in pendingTabs" :key="tab.id" class="line">
-                <bdi class="grow">{{ current.tabs.indexOf(tab) + 1 }}. {{ tab.title || '无标题' }}</bdi><small><bdi>{{ tab.host }}</bdi></small>
+              <li v-for="{ tab, position } in pendingTabs" :key="tab.id" class="line">
+                <bdi class="grow">{{ position }}. {{ tab.title || '无标题' }}</bdi><small><bdi>{{ tab.host }}</bdi></small>
               </li>
             </ul>
             <template v-if="pending.action.kind === 'groupTabs'">
@@ -442,7 +476,7 @@ async function submit(command: ChromeCommand) {
             </template>
             <template v-if="pending.action.kind === 'protectPage' || pending.action.kind === 'protectSite'">
               <p v-if="pending.action.kind === 'protectPage'">扩展按完整网址精确匹配。地址摘要仅保留在此资料的本机扩展中。</p>
-              <p v-else>保护 <bdi>{{ pendingTabs[0]?.host }}</bdi> 下的所有页面，不含其他子域名。</p>
+              <p v-else>保护 <bdi>{{ pendingTabs[0]?.tab.host }}</bdi> 下的所有页面，不含其他子域名。</p>
               <p class="notice">持续应用于本资料所有普通窗口。手动和自动整理时，LapraShift 都不会关闭、休眠或分组这些页面。仍可前往、固定或移动。</p>
             </template>
             <p v-if="pending.action.kind === 'closeTab'" class="notice">关闭后可能丢失未保存的内容。请先检查草稿、通话和下载。</p>
@@ -558,10 +592,14 @@ async function submit(command: ChromeCommand) {
               <label v-if="!organizing" class="grow search"><Search :size="15" aria-hidden="true" />
                 <input v-model="search" type="search" :disabled="busy" aria-label="搜索标签" placeholder="搜索标题或主机名" autocomplete="off" />
               </label>
-              <button type="button" id="auto-organize" :aria-pressed="organizing" :disabled="busy"
+              <button v-if="!organizing" type="button" id="ai-tabs" :aria-pressed="smart" :disabled="busy"
+                @click="smart = !smart">{{ smart ? '返回手动管理' : 'AI 智能分类' }}</button>
+              <button v-if="!smart" type="button" id="auto-organize" :aria-pressed="organizing" :disabled="busy"
                 @click="organizing = !organizing">{{ organizing ? '返回手动管理' : '自动整理' }}</button>
             </div>
             <ChromeOrganizer v-if="organizing" :current="current" :busy="busy" @review="reviewSuggestion" />
+            <AiTabs v-else-if="smart && visible && !pending && !busy" :tabs="eligible" :initial="selected"
+              @review="reviewAiGroup" @cancel="smart = false" @ai="emit('ai')" />
             <section v-else class="card listing">
               <div class="line list-head">
                 <strong class="grow">{{ matches.length }} 页 · 已选 {{ selected.length }}</strong>
@@ -574,12 +612,17 @@ async function submit(command: ChromeCommand) {
                 </button>
               </div>
               <p class="hint">本窗口内勾选 2 至 50 页。更改筛选会清空选择。{{ eligible.length > 50 ? '请先缩小范围再全选。' : '' }}</p>
+              <nav v-if="pageCount > 1" class="line row" aria-label="标签分页">
+                <small class="grow" role="status">第 {{ tabPage + 1 }} / {{ pageCount }} 页 · 翻页保留勾选</small>
+                <button type="button" :disabled="busy || !tabPage" @click="tabPage--">上一页</button>
+                <button type="button" :disabled="busy || tabPage + 1 >= pageCount" @click="tabPage++">下一页</button>
+              </nav>
               <p v-if="!matches.length" class="row">{{ current.tabs.length ? '没有匹配的标签页，请调整筛选。' : '此窗口暂无标签页。' }}</p>
-              <div v-for="tab in matches" :key="tab.id" class="row tab" :class="{ checked: selected.includes(tab.id) }">
+              <div v-for="tab in displayedTabs" :key="tab.id" class="row tab" :class="{ checked: selectedIds.has(tab.id) }">
                 <div class="line">
                   <label class="grow">
                     <input v-model="selected" type="checkbox" :value="tab.id" :aria-label="'选择' + (tab.title || '无标题')"
-                      :disabled="busy || !groupable(tab) || (selected.length >= 50 && !selected.includes(tab.id))" />
+                      :disabled="busy || !groupable(tab) || (selected.length >= 50 && !selectedIds.has(tab.id))" />
                     <span class="grow">
                       <bdi class="clip" :title="tab.title">{{ tab.title || '无标题' }}</bdi>
                       <small><bdi>{{ tab.host || '非普通网页' }}</bdi>

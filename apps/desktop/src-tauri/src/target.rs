@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-fn pick_exe(owner: isize) -> Result<Option<PathBuf>> {
+pub(crate) fn pick_exe(owner: isize) -> Result<Option<PathBuf>> {
     let mut file = vec![0u16; 32768];
     let filter: Vec<_> = "Windows 应用 (*.exe)\0*.exe\0\0".encode_utf16().collect();
     let mut dialog = OPENFILENAMEW {

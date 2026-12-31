@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { Activity, Pause, Play } from '@lucide/vue'
 import ChromeHistory from './ChromeHistory.vue'
+import AiAnalysis from './AiAnalysis.vue'
 import { growth, useChromeMemory } from './chromeMemory'
 import { trend } from './liveMonitor'
 import { time } from './session'
@@ -13,6 +14,7 @@ const props = defineProps<{
   tabScope: string
   discardedCount: number
 }>()
+const emit = defineEmits<{ ai: [] }>()
 const { running, error, latest, history, enabled, minutes, threshold, hold, alert } = useChromeMemory(props)
 const metrics = { workingSet: '专用工作集', cpu: 'CPU', processes: '进程数' }
 type Metric = keyof typeof metrics
@@ -98,6 +100,7 @@ function duration(ms: number) {
     </p>
     <p v-else>当前没有来自扩展的窗口和标签数据。</p>
     <p>按 Windows 标准安装路径识别 Chrome，跨个人资料汇总。CPU 按整机计算，内存按进程去重，无法分摊到单个标签。暂停或缺测后重新计算增量。</p>
+    <AiAnalysis v-if="visible" :key="tabScope + '/' + running" source="memory" :points="history" @ai="emit('ai')" />
     <div class="reminders">
       <label><input v-model="enabled" type="checkbox" />持续增长提醒</label>
       <div v-if="enabled" class="row">
@@ -118,7 +121,7 @@ function duration(ms: number) {
       <p v-if="alert.active" role="alert" class="notice">内存增量已持续达到阈值。可在 Chrome 任务管理器核查渲染进程、扩展和 GPU 占用。</p>
     </div>
   </section>
-  <ChromeHistory :visible="visible" />
+  <ChromeHistory :visible="visible" @ai="emit('ai')" />
 </template>
 
 <style scoped>

@@ -9,7 +9,7 @@ export type ChromeSample = Pick<Sample, 'at' | 'processes' | 'identity' | 'logic
   unverified: number
   session: string
 }
-type Reading = ReturnType<typeof point> & { tabs: number | null, since: number }
+type Reading = ReturnType<typeof point> & { tabs: number | null, since: number, unverified: number }
 
 function asSample(sample: ChromeSample): Sample {
   return { ...sample, workingSet: sample.privateWorkingSet, tcpConnections: null, ports: [], portCounts: [] }
@@ -27,7 +27,7 @@ export function record(history: Reading[], sample: ChromeSample, previous: Chrom
     ? last.since : next.at
   const retained = last && last.at >= next.at ? []
     : history.slice(-180).filter(item => item.at >= next.at - 15 * minute)
-  return [...retained, { ...next, tabs, since }]
+  return [...retained, { ...next, tabs, since, unverified: sample.unverified }]
 }
 
 export function growth(history: Reading[], minutes = 15) {

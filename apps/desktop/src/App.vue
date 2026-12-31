@@ -4,7 +4,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
   Activity, Bookmark, ChartNoAxesCombined, CircleAlert, CodeXml, FlaskConical, FolderOpen, MessagesSquare, MousePointerClick,
   LayoutGrid, Network, PanelBottomClose, Power, Stethoscope, Trash2, ListChecks, PanelsTopLeft,
-  ArchiveRestore, Plane, ScanSearch, Send, ShieldCheck, SquareTerminal,
+  ArchiveRestore, Plane, ScanSearch, Send, ShieldCheck, SquareTerminal, Sparkles,
 } from '@lucide/vue'
 import mark from '../src-tauri/icon.svg'
 import LaunchForm from './LaunchForm.vue'
@@ -18,6 +18,7 @@ import TrafficHistory from './TrafficHistory.vue'
 import TransferCenter from './TransferCenter.vue'
 import JournalCenter from './JournalCenter.vue'
 import ChromeCenter from './ChromeCenter.vue'
+import AiSettings from './AiSettings.vue'
 import { useTraffic } from './traffic'
 import { useQuality, type QualityHint } from './quality'
 import { routeName, usePreferences, type Saved } from './preferences'
@@ -46,7 +47,10 @@ const submitting = ref(false)
 const inspecting = ref(false)
 const batchBusy = ref(false)
 const busy = computed(() => selecting.value || submitting.value || saving.value || batchBusy.value)
-const page = ref<'launch' | 'overview' | 'endpoints' | 'quality' | 'traffic' | 'journal' | 'transfer' | 'chrome'>('launch')
+const page = ref<'launch' | 'overview' | 'endpoints' | 'quality' | 'traffic' | 'journal' | 'transfer' | 'chrome' | 'ai'>('launch')
+function showAi() {
+  if (!busy.value && !quality.busy && !traffic.busy) page.value = 'ai'
+}
 const qualityHint = ref<QualityHint>()
 const quality = useQuality(windows, visible, () => showQuality())
 const traffic = useTraffic(windows, visible, () => showTraffic())
@@ -273,6 +277,9 @@ async function edit() {
       <button type="button" id="chrome-page" :aria-pressed="page === 'chrome'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'chrome'">
         <PanelsTopLeft :size="16" aria-hidden="true" />Chrome 管理
       </button>
+      <button type="button" id="ai-page" :aria-pressed="page === 'ai'" :disabled="busy || traffic.busy || quality.busy" @click="showAi">
+        <Sparkles :size="16" aria-hidden="true" />AI 服务
+      </button>
       <button v-if="settings" type="button" id="transfer-page" :aria-pressed="page === 'transfer'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'transfer'">
         <ArchiveRestore :size="16" aria-hidden="true" />迁移与备份
       </button>
@@ -302,7 +309,8 @@ async function edit() {
       :visible="visible" :hint="qualityHint" />
     <TrafficHistory v-if="page === 'traffic'" :traffic="traffic" :settings="settings" :visible="visible" />
     <JournalCenter v-if="page === 'journal'" :visible="visible" :entries="settings?.entries ?? []" />
-    <ChromeCenter v-if="page === 'chrome'" :visible="visible" :endpoints="settings?.endpoints ?? []" @busy="batchBusy = $event" />
+    <AiSettings v-if="page === 'ai'" :visible="visible" @busy="batchBusy = $event" />
+    <ChromeCenter v-if="page === 'chrome'" :visible="visible" :endpoints="settings?.endpoints ?? []" @busy="batchBusy = $event" @ai="showAi" />
     <TransferCenter v-if="page === 'transfer' && settings" :settings="settings" :visible="visible"
       :saving="saving" :change="change" @applied="changeSelection()" />
     <AppOverview :change="change" v-if="page === 'overview' && settings" :settings="settings" :visible="visible" :saving="saving"
@@ -390,7 +398,7 @@ async function edit() {
           </button>
         </div>
         <LiveMonitor v-if="target && monitoring" :key="target.id" :target="target"
-          :visible="visible && page === 'launch'" :saved-port="saved?.port" />
+          :visible="visible && page === 'launch'" :saved-port="saved?.port" @ai="showAi" />
         <div v-show="!monitoring && !selecting" class="launch-area">
         <Diagnostics v-if="target && (observation || attempt)" :key="target.id"
           :target="target" :demo="kind === 'demo'" :attempt="attempt" :observation="observation"

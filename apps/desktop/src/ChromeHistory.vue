@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { History, RefreshCw } from '@lucide/vue'
+import AiAnalysis from './AiAnalysis.vue'
 import { analyzeHistory, ranges, useChromeHistory } from './chromeHistory'
 import { duration, historyDate, size } from './trafficReport'
 
 const props = defineProps<{ visible: boolean }>()
+const emit = defineEmits<{ ai: [] }>()
 const { hours, data, busy, error, notice, refresh } = useChromeHistory(props)
 const report = computed(() => data.value && analyzeHistory(data.value.points, hours.value, data.value.at))
+const inRange = computed(() => {
+  const range = report.value
+  return range && data.value ? data.value.points.filter(p => p.at >= range.start && p.at <= range.end) : []
+})
 const latest = computed(() => report.value?.latest)
 const trend = computed(() => latest.value?.trend)
 const status = computed(() => {
@@ -99,6 +105,8 @@ function signed(bytes: number) {
         <p>内存增长不能单独证明存在泄漏。可在 Chrome 中按 Shift + Esc，按内存占用排序，排查渲染进程和扩展。</p>
       </template>
       <p v-else-if="report.count">末次采样缺测，连续记录已中断。恢复后重新计算增量。</p>
+      <AiAnalysis v-if="visible && inRange.length" :key="hours + '/' + data?.running" source="history"
+        :points="inRange" @ai="emit('ai')" />
       <details v-if="report.chart">
         <summary>如何判断持续增长</summary>
         <p>覆盖时长只累计连续有效点之间的时间。暂停、重启、缺测或间隔过长时断开。图中每 {{ report.chart.minutes }} 分钟保留首尾和极值，分析使用最近连续段的原始读数。</p>

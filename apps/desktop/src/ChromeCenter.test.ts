@@ -4,6 +4,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ChromeCenter from './ChromeCenter.vue'
 import ChromeMemory from './ChromeMemory.vue'
+import * as ai from './ai'
 import type { ChromeStatus, ChromeTab, OrganizerEntry, Profile, ProtectionRule } from './chrome'
 
 const tab: ChromeTab = {
@@ -45,6 +46,7 @@ beforeEach(() => {
   })
 })
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.useRealTimers()
   clearMocks()
 })
@@ -58,6 +60,251 @@ async function advance(ms = 1500) {
   await vi.advanceTimersByTimeAsync(ms)
   await flushPromises()
 }
+
+const aiModel: ai.AiStatus = {
+  revision: 12, previous: null, savedBases: [],
+  current: { source: 'custom', provider: '示例服务', baseUrl: 'https://model.example/v1', model: 'test-chat',
+    api: 'chat', auth: 'none' },
+}
+const pages = [
+  { ...tab, id: 101, title: '内部笔记', host: 'notes.example' },
+  { ...tab, id: 202, title: '文'.repeat(140) },
+  { ...tab, id: 303, title: 'https://docs.example/secret' },
+  { ...tab, id: 404, active: true },
+  { ...tab, id: 505, protection: 'site' as const },
+  { ...tab, id: 606, grouped: true },
+  { ...tab, id: 707, loading: true },
+  { ...tab, id: 808, host: 'https://example.org/path' },
+]
+async function openAi(tabs: ChromeTab[] = pages, status = aiModel) {
+  const model = vi.spyOn(ai, 'readAi').mockResolvedValue(status)
+  const active = { ...work, windows: [work.windows[0], { id: 32, focused: true, tabs }] }
+  read.mockResolvedValue({ ...snapshot, profiles: [active, other] })
+  const panel = await open()
+  await panel.get('#chrome-tabs').trigger('click')
+  expect(model).not.toHaveBeenCalled()
+  await panel.get('#ai-tabs').trigger('click')
+  await flushPromises()
+  return panel
+}
+
+it('sends only temporary IDs and hostnames on confirmation, then reviews one edited group locally', async () => {
+  const classify = vi.spyOn(ai, 'classifyAi').mockResolvedValue([{ name: '建议', ids: [1, 2] }])
+  const panel = await openAi()
+  expect(panel.get('.ai-task').text()).toContain('示例服务 · test-chat')
+  expect(panel.get('.recipient').text()).toContain('https://model.example/v1')
+  expect(panel.findAll('.ai-page')).toHaveLength(3)
+  expect(classify).not.toHaveBeenCalled()
+  const button = panel.get('.ai-confirm')
+  await Promise.all([button.trigger('click'), button.trigger('click')])
+  await flushPromises()
+  expect(classify).toHaveBeenCalledExactlyOnceWith(aiModel, [
+    { id: 1, host: 'notes.example' }, { id: 2, host: 'docs.example' }, { id: 3, host: 'docs.example' },
+  ])
+  expect(run).not.toHaveBeenCalled()
+  expect(panel.find('.ai-confirm').exists()).toBe(false)
+  await panel.get('.ai-group').setValue('工作记录')
+  await panel.get('[aria-label="第 2 页归属"]').setValue('-1')
+  expect(panel.get<HTMLButtonElement>('.ai-review').element.disabled).toBe(true)
+  await panel.get('[aria-label="第 3 页归属"]').setValue('0')
+  await panel.get('.ai-review').trigger('click')
+  expect(panel.get<HTMLInputElement>('.review input').element.value).toBe('工作记录')
+  expect(panel.get('.review').text()).toContain('内部笔记')
+  expect(panel.get('.review').text()).not.toContain('文'.repeat(30))
+  expect(run).not.toHaveBeenCalled()
+  await panel.get('#confirm-chrome').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_action', {
+    action: { kind: 'groupTabs', name: '工作记录', tabIds: [101, 303], windowId: 32, session: 41, revision: 5 },
+  })
+})
+
+it('renumbers only checked pages and attaches bounded titles without embedded URLs on opt-in', async () => {
+  const classify = vi.spyOn(ai, 'classifyAi').mockResolvedValue([])
+  const panel = await openAi()
+  await panel.get('.ai-titles').setValue(true)
+  await panel.get('.ai-page').setValue(false)
+  expect(classify).not.toHaveBeenCalled()
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(classify).toHaveBeenCalledExactlyOnceWith(aiModel, [
+    { id: 1, host: 'docs.example', title: '文'.repeat(120) }, { id: 2, host: 'docs.example' },
+  ])
+  expect(panel.get('.ai-task').text()).toContain('没有合适的分组')
+  await panel.get('.ai-cancel').trigger('click')
+  await panel.get('#ai-tabs').trigger('click')
+  await flushPromises()
+  expect(panel.get<HTMLInputElement>('.ai-titles').element.checked).toBe(false)
+  await panel.get('.ai-settings').trigger('click')
+  expect(panel.emitted('ai')).toHaveLength(1)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('omits titles containing query parameters even without an absolute URL', async () => {
+  const classify = vi.spyOn(ai, 'classifyAi').mockResolvedValue([])
+  const panel = await openAi([
+    { ...tab, id: 101, title: '检索结果 ?q=示例&item=42' },
+    { ...tab, id: 202, title: 'intranet:8080?q=示例' },
+    { ...tab, id: 303, title: '普通标题' },
+  ])
+  await panel.get('.ai-titles').setValue(true)
+  expect(panel.get('.ai-task').text()).not.toContain('示例&item')
+  expect(panel.get('.ai-task').text()).not.toContain('intranet')
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(classify).toHaveBeenCalledExactlyOnceWith(aiModel, [
+    { id: 1, host: tab.host }, { id: 2, host: tab.host }, { id: 3, host: tab.host, title: '普通标题' },
+  ])
+})
+
+it('blocks tag classification when only a different recipient has saved credentials', async () => {
+  const classify = vi.spyOn(ai, 'classifyAi').mockResolvedValue([])
+  const panel = await openAi(pages, { ...aiModel, current: { ...aiModel.current!, auth: 'bearer' },
+    savedBases: ['https://model.example/v2'] })
+  expect(panel.get('.ai-task [role=alert]').text()).toContain('授权不可用')
+  expect(panel.get<HTMLButtonElement>('.ai-confirm').element.disabled).toBe(true)
+  await panel.get('.ai-settings').trigger('click')
+  expect(panel.emitted('ai')).toHaveLength(1)
+  expect(classify).not.toHaveBeenCalled()
+})
+
+it('requires two to thirty checked pages and does not silently truncate larger sets', async () => {
+  const classify = vi.spyOn(ai, 'classifyAi').mockResolvedValue([])
+  const panel = await openAi(Array.from({ length: 31 }, (_, i) => ({ ...tab, id: i + 100 })))
+  const checks = panel.findAll<HTMLInputElement>('.ai-page')
+  const confirm = panel.get<HTMLButtonElement>('.ai-confirm')
+  expect(checks.every(check => !check.element.checked)).toBe(true)
+  await checks[0].setValue(true)
+  expect(confirm.element.disabled).toBe(true)
+  for (const check of checks.slice(1, 30)) await check.setValue(true)
+  expect(checks[30].element.disabled).toBe(true)
+  expect(confirm.element.disabled).toBe(false)
+  expect(classify).not.toHaveBeenCalled()
+})
+
+it('bounds both lists and maps cross-page selections to window positions through final confirmation', async () => {
+  const tabs = Array.from({ length: 2501 }, (_, index) => ({
+    ...tab, id: 8000 - index, title: '文档 ' + (index + 1), host: 'page' + (index + 1) + '.example',
+  }))
+  vi.spyOn(ai, 'readAi').mockResolvedValue(aiModel)
+  const classify = vi.spyOn(ai, 'classifyAi').mockResolvedValue([{ name: '文档', ids: [2, 1] }])
+  read.mockResolvedValue({ ...snapshot, profiles: [{ ...work, windows: [{ id: 32, focused: true, tabs }] }] })
+  const panel = await open()
+  await panel.get('#chrome-tabs').trigger('click')
+  expect(panel.findAll('.tab')).toHaveLength(50)
+  await panel.get('[aria-label="选择文档 1"]').setValue(true)
+  await panel.get('[aria-label="标签分页"] button:last-child').trigger('click')
+  await panel.get('[aria-label="选择文档 51"]').setValue(true)
+  await panel.get('#ai-tabs').trigger('click')
+  await flushPromises()
+  expect(panel.findAll('.ai-page')).toHaveLength(2)
+  expect(panel.get('.pages-list').text()).toContain('#2 · page51.example')
+  await panel.get('.choices button:last-child').trigger('click')
+  expect(panel.findAll('.ai-page')).toHaveLength(50)
+  expect(panel.get<HTMLButtonElement>('.ai-confirm').element.disabled).toBe(true)
+  await panel.findAll('.choices button')[1].trigger('click')
+  await panel.get('.ai-page').setValue(true)
+  await panel.get('.choices button').trigger('click')
+  await panel.get('.ai-page').setValue(true)
+  await panel.get('.choices [aria-pressed]').trigger('click')
+  expect(panel.findAll('.ai-page')).toHaveLength(2)
+  expect(panel.get('.pages-list').text()).toContain('#1 · page1.example')
+  expect(classify).not.toHaveBeenCalled()
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(classify).toHaveBeenCalledExactlyOnceWith(aiModel, [
+    { id: 1, host: 'page1.example' }, { id: 2, host: 'page51.example' },
+  ])
+  await panel.get('.ai-review').trigger('click')
+  expect(panel.get('.review ul').text()).toContain('51. 文档 51')
+  expect(run).not.toHaveBeenCalled()
+  await panel.get('#confirm-chrome').trigger('click')
+  await flushPromises()
+  expect(run).toHaveBeenCalledExactlyOnceWith('chrome_action', {
+    action: { kind: 'groupTabs', name: '文档', tabIds: [8000, 7950], windowId: 32, session: 41, revision: 5 },
+  })
+  await panel.get('[type=search]').setValue('page2501.example')
+  expect(panel.findAll('.tab')).toHaveLength(1)
+  expect(panel.get('.tab').text()).toContain('文档 2501')
+})
+
+it('does not send stale selections after a model change and requires a fresh confirmation', async () => {
+  const classify = vi.spyOn(ai, 'classifyAi').mockRejectedValueOnce('stale').mockResolvedValue([])
+  const panel = await openAi()
+  vi.mocked(ai.readAi).mockResolvedValue({ ...aiModel, revision: 13, current: { ...aiModel.current!, model: 'next' } })
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(panel.get('.ai-task [role=alert]').text()).toContain('全局模型')
+  expect(panel.find('.ai-confirm').exists()).toBe(false)
+  await panel.get('.ai-task button:not(.ai-settings)').trigger('click')
+  await flushPromises()
+  expect(panel.get('.recipient').text()).toContain('next')
+  expect(classify).toHaveBeenCalledTimes(1)
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  expect(classify.mock.calls[1][0].revision).toBe(13)
+  expect(run).not.toHaveBeenCalled()
+})
+
+async function changeAiScope(panel: Awaited<ReturnType<typeof openAi>>, reason: string) {
+  if (reason === 'hidden') await panel.setProps({ visible: false })
+  if (reason === 'filter') await panel.get('[aria-label="标签状态"]').setValue('eligible')
+  if (reason === 'search') await panel.get('[type=search]').setValue('example')
+  if (reason === 'window') await panel.get('[aria-label="选择普通窗口"]').setValue('31')
+  if (reason === 'profile') await panel.findAll('.profiles button')[1].trigger('click')
+  if (reason === 'revision') {
+    const windows = [work.windows[0], { id: 32, focused: true, tabs: pages }]
+    read.mockResolvedValue({ ...snapshot, profiles: [{ ...work, revision: 6, windows }, other] })
+    await advance()
+  }
+}
+const scopeChanges = ['filter', 'search', 'window', 'profile', 'revision', 'hidden']
+it.each(scopeChanges)('drops a pending classification and ignores its response after %s', async reason => {
+  let finish!: (value: ai.AiGroup[]) => void
+  vi.spyOn(ai, 'classifyAi').mockReturnValue(new Promise(resolve => { finish = resolve }))
+  const cancel = vi.spyOn(ai, 'cancelAi').mockResolvedValue()
+  const panel = await openAi()
+  await panel.get('.ai-confirm').trigger('click')
+  await changeAiScope(panel, reason)
+  expect(cancel).toHaveBeenCalledTimes(1)
+  finish([{ name: '迟到结果', ids: [1, 2] }])
+  await flushPromises()
+  expect(panel.find('.ai-task').exists()).toBe(false)
+  expect(panel.find('.review').exists()).toBe(false)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it.each(scopeChanges)('invalidates a reviewed AI group after %s even if the IDs still match', async reason => {
+  vi.spyOn(ai, 'classifyAi').mockResolvedValue([{ name: '旧建议', ids: [1, 2] }])
+  const panel = await openAi()
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  await panel.get('.ai-review').trigger('click')
+  const confirm = panel.get('#confirm-chrome')
+  await changeAiScope(panel, reason)
+  expect(panel.find('.review').exists()).toBe(false)
+  expect(panel.find('.ai-task').exists()).toBe(false)
+  await confirm.trigger('click')
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('keeps the AI draft across unrelated updates but discards it on a revision of the selected profile', async () => {
+  vi.spyOn(ai, 'classifyAi').mockResolvedValue([{ name: '文档', ids: [1, 2] }])
+  const panel = await openAi()
+  await panel.get('.ai-confirm').trigger('click')
+  await flushPromises()
+  await panel.get('.ai-group').setValue('待核对')
+  const windows = [work.windows[0], { id: 32, focused: true, tabs: structuredClone(pages) }]
+  read.mockResolvedValue({ ...snapshot, profiles: [{ ...work, windows }, { ...other, revision: 2 }] })
+  await advance()
+  expect(panel.get<HTMLInputElement>('.ai-group').element.value).toBe('待核对')
+  const review = panel.get('.ai-review')
+  await changeAiScope(panel, 'revision')
+  expect(panel.find('.ai-task').exists()).toBe(false)
+  await review.trigger('click')
+  expect(panel.find('.review').exists()).toBe(false)
+  expect(run).not.toHaveBeenCalled()
+})
 
 it('requires explicit registration and opt-in, stops the link before allowing removal', async () => {
   const empty = { registered: false, damaged: false, listening: false, profiles: [] }

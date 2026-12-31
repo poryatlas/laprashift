@@ -37,6 +37,15 @@
         if (!panel.textContent.includes('已取消操作。') || !panel.textContent.includes('记录已关闭')) return false
         root.dataset.historyChecked = '1'
       }
+      if (!root.dataset.aiChecked) {
+        if (!document.querySelector('#ai-page[aria-pressed="true"]')) {
+          document.querySelector('#ai-page:enabled')?.click()
+          return false
+        }
+        if (!document.querySelector('#ai-rules[aria-pressed="true"]') ||
+          !document.querySelector('#ai-current')?.textContent.includes('AI 未启用')) return false
+        root.dataset.aiChecked = '1'
+      }
       if (!document.querySelector('#endpoint-page[aria-pressed="true"]')) {
         document.querySelector('#endpoint-page:enabled')?.click()
         return false

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Activity, CircleAlert, Pause, Play } from '@lucide/vue'
+import AiAnalysis from './AiAnalysis.vue'
 import { trend, useLiveMonitor, type Metric } from './liveMonitor'
 import { time, type Target } from './session'
 
 const props = defineProps<{ target: Target, visible: boolean, savedPort?: number | null }>()
+const emit = defineEmits<{ ai: [] }>()
 const { seconds, paused, latest, points, error } = useLiveMonitor(props)
 const metrics = {
   cpu: 'CPU', workingSet: '内存工作集', tcpConnections: '本机 TCP', processes: '进程数',
@@ -96,6 +98,8 @@ function format(key: Metric, value: number | null | undefined) {
       <span>{{ connection }}</span>
     </div>
     <p>来自 Windows 进程和 TCP 表，仅统计所选路径的进程。CPU 按整机计算，工作集含共享内存。回环 TCP 连接可能漏掉短连接，端口不能证明代理生效。</p>
+    <AiAnalysis v-if="visible" :key="target.id + '/' + seconds + '/' + paused" source="live"
+      :application="target.name" :points="points" @ai="emit('ai')" />
   </section>
 </template>
 

@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod ai;
+#[cfg(windows)]
 mod chrome;
 #[cfg(windows)]
 mod chrome_memory;
@@ -122,6 +124,7 @@ fn build_with_context(
         .manage(launch::batch::Gate::default())
         .setup(move |app| {
             settings::install(app, _hidden_test);
+            ai::install(app, _hidden_test);
             legacy::install(app, _hidden_test);
             journal::install(app, _hidden_test);
             chrome_memory::history::install(app, _hidden_test);
@@ -138,6 +141,14 @@ fn build_with_context(
         .invoke_handler(tauri::generate_handler![
             preview_chromium,
             check_port,
+            ai::ai_status,
+            ai::ai_pi_info,
+            ai::ai_pi_pick,
+            ai::ai_choices,
+            ai::ai_save,
+            ai::ai_forget,
+            ai::ai_exchange,
+            ai::ai_cancel,
             chrome_memory::chrome_memory,
             chrome_memory::history::chrome_history,
             chrome_memory::history::chrome_history_control,
