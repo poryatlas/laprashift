@@ -2,6 +2,13 @@ fn main() {
     let manifest = tauri_build::AppManifest::new().commands(&[
         "preview_chromium",
         "check_port",
+        "chrome_memory",
+        "chrome_history",
+        "chrome_history_control",
+        "chrome_status",
+        "chrome_link",
+        "chrome_registration",
+        "chrome_action",
         "quality_status",
         "quality_start",
         "quality_stop",

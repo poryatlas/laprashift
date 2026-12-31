@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
   Activity, Bookmark, ChartNoAxesCombined, CircleAlert, CodeXml, FlaskConical, FolderOpen, MessagesSquare, MousePointerClick,
-  LayoutGrid, Network, PanelBottomClose, Power, Stethoscope, Trash2, ListChecks,
+  LayoutGrid, Network, PanelBottomClose, Power, Stethoscope, Trash2, ListChecks, PanelsTopLeft,
   ArchiveRestore, Plane, ScanSearch, Send, ShieldCheck, SquareTerminal,
 } from '@lucide/vue'
 import mark from '../src-tauri/icon.svg'
@@ -17,6 +17,7 @@ import QualityCenter from './QualityCenter.vue'
 import TrafficHistory from './TrafficHistory.vue'
 import TransferCenter from './TransferCenter.vue'
 import JournalCenter from './JournalCenter.vue'
+import ChromeCenter from './ChromeCenter.vue'
 import { useTraffic } from './traffic'
 import { useQuality, type QualityHint } from './quality'
 import { routeName, usePreferences, type Saved } from './preferences'
@@ -45,7 +46,7 @@ const submitting = ref(false)
 const inspecting = ref(false)
 const batchBusy = ref(false)
 const busy = computed(() => selecting.value || submitting.value || saving.value || batchBusy.value)
-const page = ref<'launch' | 'overview' | 'endpoints' | 'quality' | 'traffic' | 'journal' | 'transfer'>('launch')
+const page = ref<'launch' | 'overview' | 'endpoints' | 'quality' | 'traffic' | 'journal' | 'transfer' | 'chrome'>('launch')
 const qualityHint = ref<QualityHint>()
 const quality = useQuality(windows, visible, () => showQuality())
 const traffic = useTraffic(windows, visible, () => showTraffic())
@@ -269,6 +270,9 @@ async function edit() {
       <button type="button" id="journal-page" :aria-pressed="page === 'journal'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'journal'">
         <ListChecks :size="16" aria-hidden="true" />事件中心
       </button>
+      <button type="button" id="chrome-page" :aria-pressed="page === 'chrome'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'chrome'">
+        <PanelsTopLeft :size="16" aria-hidden="true" />Chrome 管理
+      </button>
       <button v-if="settings" type="button" id="transfer-page" :aria-pressed="page === 'transfer'" :disabled="busy || traffic.busy || quality.busy" @click="page = 'transfer'">
         <ArchiveRestore :size="16" aria-hidden="true" />迁移与备份
       </button>
@@ -298,6 +302,7 @@ async function edit() {
       :visible="visible" :hint="qualityHint" />
     <TrafficHistory v-if="page === 'traffic'" :traffic="traffic" :settings="settings" :visible="visible" />
     <JournalCenter v-if="page === 'journal'" :visible="visible" :entries="settings?.entries ?? []" />
+    <ChromeCenter v-if="page === 'chrome'" :visible="visible" :endpoints="settings?.endpoints ?? []" @busy="batchBusy = $event" />
     <TransferCenter v-if="page === 'transfer' && settings" :settings="settings" :visible="visible"
       :saving="saving" :change="change" @applied="changeSelection()" />
     <AppOverview :change="change" v-if="page === 'overview' && settings" :settings="settings" :visible="visible" :saving="saving"

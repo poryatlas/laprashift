@@ -487,7 +487,7 @@ fn inspect_candidate(name: &[u16], pid: u32) -> Result<(PathBuf, Instance)> {
     Ok((path, instance))
 }
 
-fn visit_processes(mut visit: impl FnMut(&[u16], u32) -> Result<()>) -> Result<()> {
+pub(crate) fn visit_processes(mut visit: impl FnMut(&[u16], u32) -> Result<()>) -> Result<()> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
         return Err(process_error(unsafe { GetLastError() }));
@@ -517,11 +517,11 @@ fn visit_processes(mut visit: impl FnMut(&[u16], u32) -> Result<()>) -> Result<(
     }
 }
 
-struct Inspected {
-    path: PathBuf,
-    instance: Instance,
-    handle: OwnedHandle,
-    cpu_ticks: Option<u64>,
+pub(crate) struct Inspected {
+    pub(crate) path: PathBuf,
+    pub(crate) instance: Instance,
+    pub(crate) handle: OwnedHandle,
+    pub(crate) cpu_ticks: Option<u64>,
 }
 
 impl Inspected {
@@ -542,7 +542,7 @@ fn ticks(time: FILETIME) -> u64 {
     u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
 }
 
-fn inspect(pid: u32) -> Result<Inspected> {
+pub(crate) fn inspect(pid: u32) -> Result<Inspected> {
     let raw = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,

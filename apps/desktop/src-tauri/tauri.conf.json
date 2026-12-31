@@ -29,6 +29,13 @@
           "permissions": [
             "allow-preview-chromium",
             "allow-check-port",
+            "allow-chrome-status",
+            "allow-chrome-memory",
+            "allow-chrome-history",
+            "allow-chrome-history-control",
+            "allow-chrome-registration",
+            "allow-chrome-link",
+            "allow-chrome-action",
             "allow-quality-status",
             "allow-quality-start",
             "allow-quality-stop",

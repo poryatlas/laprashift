@@ -1,4 +1,8 @@
 #[cfg(windows)]
+mod chrome;
+#[cfg(windows)]
+mod chrome_memory;
+#[cfg(windows)]
 mod codex;
 #[cfg(windows)]
 mod discord;
@@ -113,12 +117,14 @@ fn build_with_context(
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder
+        .manage(chrome::Service::default())
         .manage(launch::State::default())
         .manage(launch::batch::Gate::default())
         .setup(move |app| {
             settings::install(app, _hidden_test);
             legacy::install(app, _hidden_test);
             journal::install(app, _hidden_test);
+            chrome_memory::history::install(app, _hidden_test);
             traffic::install(app, _hidden_test);
             if !_hidden_test {
                 tray::setup(app, true)?;
@@ -132,6 +138,13 @@ fn build_with_context(
         .invoke_handler(tauri::generate_handler![
             preview_chromium,
             check_port,
+            chrome_memory::chrome_memory,
+            chrome_memory::history::chrome_history,
+            chrome_memory::history::chrome_history_control,
+            chrome::chrome_status,
+            chrome::chrome_link,
+            chrome::chrome_registration,
+            chrome::chrome_action,
             quality::quality_status,
             quality::quality_start,
             quality::quality_stop,

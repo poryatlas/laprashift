@@ -146,6 +146,17 @@ fn exercise_window(window: &WebviewWindow, port: u16, started: Instant) -> bool 
     let codex = cfg!(windows) && std::env::args().any(|arg| arg == "--check-running-codex");
     let script = format!("({})({port}, {codex})", include_str!("native_smoke.js"));
     let ready = wait_ready(window, &script, started);
+    if !ready {
+        let (tx, rx) = mpsc::channel();
+        let stage = "document.querySelector('#app')?.dataset.page || 'start'";
+        let _ = window.eval_with_callback(stage, move |result| {
+            let _ = tx.send(result);
+        });
+        eprintln!(
+            "Hidden navigation stage: {:?}",
+            rx.recv_timeout(Duration::from_secs(1))
+        );
+    }
     #[cfg(windows)]
     if ready {
         let mark = "(() => {document.querySelector('#app').dataset.draft='kept';return true})()";

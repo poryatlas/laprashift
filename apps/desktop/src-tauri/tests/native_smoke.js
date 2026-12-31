@@ -7,6 +7,36 @@
     const name = document.querySelector('#endpoint-name')
     const input = document.querySelector('#endpoint-port')
     if (trayStage === 'draft') {
+      if (!root.dataset.chromeChecked) {
+        // The off-screen fixture has no packaged host. Verify a successful
+        // status response without registering, connecting, or sampling.
+        if (!document.querySelector('#chrome-page[aria-pressed="true"]')) {
+          document.querySelector('#chrome-page:enabled')?.click()
+          return false
+        }
+        if (!document.querySelector('#chrome-register:enabled') ||
+            !document.querySelector('#chrome-link:disabled') ||
+            document.querySelector('.chrome [role="alert"]')) return false
+        root.dataset.chromeChecked = '1'
+      }
+      if (!root.dataset.historyChecked) {
+        // This fixture rejects the native prompt. Exercise both commands
+        // without reading an existing archive or starting the recorder.
+        if (!document.querySelector('#chrome-memory[aria-pressed="true"]')) {
+          document.querySelector('#chrome-memory:enabled')?.click()
+          return false
+        }
+        const panel = document.querySelector('.chrome [aria-label="Chrome 长期内存分析"]')
+        const toggle = panel?.querySelector('.toggle:enabled')
+        if (!toggle?.textContent.includes('开始长期记录') || panel.querySelector('[role="alert"]')) return false
+        if (!root.dataset.historyRequested) {
+          root.dataset.historyRequested = '1'
+          toggle.click()
+          return false
+        }
+        if (!panel.textContent.includes('已取消操作。') || !panel.textContent.includes('记录已关闭')) return false
+        root.dataset.historyChecked = '1'
+      }
       if (!document.querySelector('#endpoint-page[aria-pressed="true"]')) {
         document.querySelector('#endpoint-page:enabled')?.click()
         return false
@@ -134,6 +164,17 @@
       root.dataset.page = 'journal'
     } else if (page === 'journal' && document.querySelector('#journal-page[aria-pressed="true"]')) {
       if (document.querySelector('#journal-hours')?.value !== '24') return false
+      document.querySelector('#chrome-page').click()
+      root.dataset.page = 'chrome'
+    } else if (page === 'chrome' && document.querySelector('#chrome-windows[aria-pressed="true"]')) {
+      // Native IPC rejects a status read from a windowless fixture, even
+      // before Vue receives its first visibility event.
+      if (!document.querySelector('.chrome')?.textContent.includes('窗口已收起') ||
+          document.querySelector('#chrome-register, #chrome-link, #confirm-chrome')) return false
+      document.querySelector('#chrome-memory').click()
+      root.dataset.page = 'chrome-memory'
+    } else if (page === 'chrome-memory' && document.querySelector('#chrome-memory[aria-pressed="true"]')) {
+      if (!document.querySelector('.chrome')?.textContent.includes('尚未采样')) return false
       document.querySelector('#transfer-page').click()
       root.dataset.page = 'transfer'
     } else if (page === 'transfer' && document.querySelector('#preset-preview')) {

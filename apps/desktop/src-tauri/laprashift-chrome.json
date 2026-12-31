@@ -1,0 +1,9 @@
+{
+  "name": "io.github.poryatlas.laprashift",
+  "description": "LapraShift Chrome bridge",
+  "path": "laprashift-chrome.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://jldompnopfdbbabpbapnhgcdhlmhnemb/"
+  ]
+}

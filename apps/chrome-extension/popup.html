@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LapraShift · Chrome 管理</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <svg width="27" height="24" viewBox="0 0 27 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 9Q5 6 8 9T14 9T20 9T26 9M2 15Q5 12 8 15T14 15T20 15T26 15M2 21Q5 18 8 21T14 21T20 21T26 21"/>
+      </svg>
+      <h1>LapraShift</h1>
+      <span id="status" role="status">正在读取</span>
+    </header>
+
+    <main>
+      <form>
+        <div class="row">
+          <label for="alias">个人资料别名</label>
+          <small id="count">0 / 24</small>
+        </div>
+        <input id="alias" required autocomplete="off" spellcheck="false" placeholder="例如工作、个人" disabled>
+        <p>连接后，桌面端可管理此资料的普通窗口和代理。扩展不访问无痕窗口。</p>
+        <label class="choice">
+          <input id="tabs" type="checkbox" aria-describedby="scope" disabled>
+          管理标签页与分组
+        </label>
+        <p id="scope">勾选后，本机桌面端可查看标题、主机名、标签状态、保护规则和整理摘要。规则和历史保存在本资料。恢复用的地址只在扩展内存中短暂保留，断开即失效。</p>
+        <button id="connect" type="submit" disabled>连接桌面端</button>
+      </form>
+      <p id="notice" role="status"></p>
+
+      <section aria-labelledby="proxy-title">
+        <h2 id="proxy-title">当前代理</h2>
+        <div class="row">
+          <div>
+            <strong id="mode">正在读取</strong>
+            <p id="control"></p>
+          </div>
+          <button id="release" type="button" disabled>交还控制</button>
+        </div>
+        <p id="hint">安装和连接时不会切换代理。所有普通窗口共享设置。</p>
+      </section>
+    </main>
+  </body>
+</html>

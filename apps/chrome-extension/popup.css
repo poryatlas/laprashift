@@ -1,0 +1,70 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.55 "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ink: #173553;
+  --muted: #51677e;
+  --line: #d4dfe6;
+  --paper: #fff;
+  --wash: #f2f6f9;
+  --ok: #1c725e;
+  --warning: #a9432d;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e2edf8;
+    --muted: #aec1d4;
+    --line: #39516a;
+    --paper: #142332;
+    --wash: #1e3042;
+    --ok: #74d4ba;
+    --warning: #ffae97;
+  }
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; width: 352px; }
+header, .row, .choice { display: flex; align-items: center; gap: 8px; }
+header { background: var(--wash); padding: 12px 18px; border-bottom: 1px solid var(--line); }
+h1 { margin: 0; font-size: 20px; font-style: italic; letter-spacing: -.6px; }
+#status { margin-left: auto; font-size: 13px; color: var(--muted); }
+#status::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 6px;
+  background: currentColor;
+}
+#status[data-state="connected"], #notice[data-success] { color: var(--ok); }
+main { padding: 16px 18px; }
+.row { justify-content: space-between; }
+label, h2 { margin: 0; font-size: 14px; font-weight: 600; }
+input, button { color: inherit; font: inherit; }
+button, #alias {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  min-height: 36px;
+  padding: 6px 10px;
+}
+#alias { margin-top: 5px; width: 100%; }
+small, p { color: var(--muted); font-size: 13px; }
+p { margin: 6px 0 0; }
+.choice { margin-top: 13px; cursor: pointer; }
+#tabs { accent-color: var(--ink); width: 16px; height: 16px; margin: 0; }
+button { cursor: pointer; font-weight: 600; }
+button:disabled { opacity: .55; cursor: default; }
+button:hover:enabled { border-color: var(--muted); background: var(--wash); }
+#connect { width: 100%; margin-top: 14px; background: var(--ink); color: var(--paper); }
+#connect:hover:enabled { opacity: .9; }
+#notice, #count[data-exceeded] { color: var(--warning); }
+#notice:empty { display: none; }
+section { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 16px; }
+section .row { margin: 7px 0 9px; }
+#mode { font-size: 16px; font-variant-numeric: tabular-nums; }
+#control { margin-top: 0; }
+:focus-visible { outline: 3px solid #b97535; outline-offset: 2px; }

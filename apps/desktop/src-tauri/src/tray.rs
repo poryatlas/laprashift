@@ -1,4 +1,4 @@
-use crate::{quality, traffic};
+use crate::{chrome_memory::history as chrome_history, quality, traffic};
 mod shortcuts;
 #[cfg(feature = "native-smoke")]
 pub(crate) mod smoke;
@@ -204,11 +204,12 @@ fn confirm_exit(app: &AppHandle) -> bool {
         return false;
     };
     let confirmed = app.get_webview_window(MAIN).is_none_or(|window|
-        confirm(&window, "退出 LapraShift", "确定退出 LapraShift？\n\n退出后将停止监控和检测，保留已保存的流量历史，清除本次质量检测记录与未保存的编辑。已启动的应用会继续运行。")
+        confirm(&window, "退出 LapraShift", &format!("确定退出 LapraShift？\n\n退出后将停止监控和检测，保留已保存的流量历史，清除本次质量检测记录与未保存的编辑。已启动的应用会继续运行。{}",crate::chrome::exit_notice(app)))
     );
     if confirmed {
         quality::shutdown(app);
         traffic::shutdown(app);
+        chrome_history::stop(app);
         // Leave the gate closed between the dialog and the event loop exiting.
         std::mem::forget(guard);
     }
@@ -246,6 +247,7 @@ pub(crate) fn exit_launcher(app: AppHandle) {
 }
 
 struct QualityStop(MenuItem<tauri::Wry>);
+struct ChromeStop(MenuItem<tauri::Wry>);
 struct TrafficStop(
     MenuItem<tauri::Wry>,
     MenuItem<tauri::Wry>,
@@ -254,6 +256,9 @@ struct TrafficStop(
 
 fn tooltip(app: &AppHandle) -> String {
     let mut text = quality::tooltip(app).to_owned();
+    if chrome_history::running(app) {
+        text.push_str(" · Chrome 内存记录中");
+    }
     let view = traffic::status(app);
     if view.running {
         if view.alerts() > 0 {
@@ -312,6 +317,21 @@ pub(crate) fn quality_changed(app: &AppHandle, view: &quality::View) {
     }
 }
 
+pub(crate) fn chrome_history_changed(app: &AppHandle) {
+    let running = chrome_history::running(app);
+    if let Some(item) = app.try_state::<ChromeStop>() {
+        let _ = item.0.set_enabled(running);
+        let _ = item.0.set_text(if running {
+            "停止 Chrome 内存记录"
+        } else {
+            "Chrome 内存记录未开启"
+        });
+    }
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        let _ = tray.set_tooltip(Some(tooltip(app)));
+    }
+}
+
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "show" => restore(app),
@@ -325,6 +345,10 @@ fn handle_menu(app: &AppHandle, id: &str) {
             let _ = app.emit_to(MAIN, "open-traffic", ());
         }
         "stop_traffic" => traffic::stop_from_tray(app),
+        "stop_chrome_history" => {
+            chrome_history::stop(app);
+            chrome_history_changed(app);
+        }
         "quit" => exit_launcher(app.clone()),
         key if key.starts_with("quick-") => shortcuts::click(app, key),
         _ => {}
@@ -343,6 +367,13 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
     let stop_traffic =
         MenuItem::with_id(app, "stop_traffic", "流量记录未开启", false, None::<&str>)?;
     let quick = shortcuts::create(app)?;
+    let stop_chrome = MenuItem::with_id(
+        app,
+        "stop_chrome_history",
+        "Chrome 内存记录未开启",
+        false,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[
@@ -352,6 +383,7 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
             &stop,
             &history,
             &stop_traffic,
+            &stop_chrome,
             &quit,
         ],
     )?;
@@ -361,6 +393,7 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
         std::sync::atomic::AtomicUsize::new(0),
     ));
     app.manage(QualityStop(stop));
+    app.manage(ChromeStop(stop_chrome));
     let tray = TrayIconBuilder::with_id(TRAY)
         .icon(icon.clone())
         .menu(&menu)
